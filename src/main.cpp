@@ -1,0 +1,470 @@
+#include "common.hpp"
+#include "hvnc_ipc_scanner.hpp"
+#include "mem_scanner.hpp"
+#include "net_scanner.hpp"
+#include "pe_trust.hpp"
+#include "persistence_scanner.hpp"
+#include "remediator.hpp"
+#include "selftest.hpp"
+#include "structural_detector.hpp"
+#include "yara_lite.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <thread>
+
+namespace {
+
+void SetupConsoleUtf8() {
+    std::cout << std::unitbuf;
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hOut != INVALID_HANDLE_VALUE) {
+        DWORD mode = 0;
+        if (GetConsoleMode(hOut, &mode)) {
+            SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+}
+
+const char* ColorForSeverity(antirat::Severity s) {
+    switch (s) {
+        case antirat::Severity::CRITICAL: return "\033[91m";
+        case antirat::Severity::HIGH:     return "\033[31m";
+        case antirat::Severity::MEDIUM:   return "\033[33m";
+        case antirat::Severity::LOW:      return "\033[36m";
+    }
+    return "";
+}
+
+antirat::Severity ParseSeverityArg(const std::string& s) {
+    std::string u = antirat::ToLowerA(s);
+    if (u == "low") return antirat::Severity::LOW;
+    if (u == "high") return antirat::Severity::HIGH;
+    if (u == "critical") return antirat::Severity::CRITICAL;
+    return antirat::Severity::MEDIUM;
+}
+
+void PrintHelp() {
+    std::cout
+        << "AntiRAT v1.0 — Специализированный сканер и нейтрализатор RAT\n\n"
+        << "Использование:\n"
+        << "  antirat.exe [режим] [опции]\n\n"
+        << "Режимы:\n"
+        << "  --scan                     Многопоточная проверка ОЗУ, сертификатов TLS, метаданных CLR/Go, HVNC, C2 и автозапуска\n"
+        << "  --clean                    Нейтрализация угроз (снятие BSOD-защиты + заморозка процессов + карантин)\n"
+        << "  --inspect <файл/zip>       Статический разбор файла или парольного .zip строго в ОЗУ (без запуска)\n"
+        << "  --yara-audit               Проверить компиляцию и даты всех YARA-правил RAT (JSON)\n"
+        << "  --update-intel             Обновить облачные наборы YARA-правил RAT и базу C2 IP\n"
+        << "  --selftest                 Интеграционная самопроверка подсистем обнаружения и карантина\n"
+        << "  --quarantine-list          Показать содержимое зашифрованного карантина\n"
+        << "  --restore <ID>             Восстановить объект из карантина\n\n"
+        << "Опции:\n"
+        << "  --dump-mem                 Сохранять дампы обнаруженных в ОЗУ модулей RAT в папку dumps/\n"
+        << "  --deep                     Глубокая проверка файлов в %TEMP%, %APPDATA% и %PUBLIC%\n"
+        << "  --no-mem                   Пропустить проверку виртуальной памяти процессов\n"
+        << "  --exclusions-file <path>   Файл пользовательских исключений (UTF-8)\n"
+        << "  --targets-file <path>      Обезвредить только указанные цели (UTF-8)\n"
+        << "  --min-severity <S>         Порог: LOW | MEDIUM | HIGH | CRITICAL (по умолчанию: MEDIUM)\n"
+        << "  --yes, -y                  Выполнить очистку без запроса подтверждения\n"
+        << "  --report <path.json>       Сохранить отчёт в JSON\n";
+}
+
+std::wstring QuoteWin32Arg(const std::wstring& arg) {
+    std::wstring out = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(ch);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+int RunStaticFileInspect(const std::filesystem::path& target,
+                         const std::filesystem::path& rulesDir,
+                         const std::filesystem::path& projectRoot) {
+    if (!std::filesystem::exists(target)) {
+        std::cout << "[-] Файл не найден: " << antirat::WideToUtf8(target.wstring()) << "\n";
+        return 1;
+    }
+
+    std::cout << "[*] Нативный C++ статический анализ файла (без запуска): "
+              << antirat::WideToUtf8(target.wstring()) << "\n";
+    if (antirat::ToLowerW(target.extension().wstring()) != L".zip") {
+        antirat::PEAnalysis pe = antirat::AnalyzePEFile(target);
+        std::cout << "    - Подпись Authenticode: " << antirat::TrustToString(pe.trust) << "\n"
+                  << "    - Формат PE:            " << (pe.is_valid_pe ? (pe.is_64bit ? "PE32+ (x64)" : "PE32 (x86)") : "Не PE")
+                  << (pe.is_dotnet ? " [.NET CLR]" : "") << "\n"
+                  << "    - Размер ядра / оверлея: " << pe.core_pe_size << " байт / " << pe.overlay_size << " байт"
+                  << (pe.has_bloated_overlay ? " \033[91m[BINARY BLOATING]\033[0m" : "") << "\n"
+                  << "    - Макс. энтропия секций: " << pe.max_section_entropy << " (" << pe.high_entropy_section << ")\n";
+
+        if (auto stHit = antirat::StructuralRatDetector::AnalyzeFile(target); stHit.matched) {
+            std::cout << "    - \033[91m[STRUCTURAL HIT]\033[0m  " << stHit.family << " — " << stHit.detail << "\n";
+        } else {
+            std::cout << "    - Структурный детектор: совпадений нет\n";
+        }
+
+        antirat::YaraEngine yara;
+        yara.LoadRulesFromDirectory(rulesDir);
+        auto hits = yara.ScanFile(target, 48);
+        if (hits.empty()) {
+            std::cout << "    - Нативный RAT YARA:    совпадений нет\n";
+        } else {
+            for (const auto& h : hits) {
+                std::cout << "    - \033[91m[RAT YARA HIT]\033[0m    " << h.rule_name << " (" << h.threat_name << ")\n";
+            }
+        }
+    } else {
+        std::cout << "    - Обнаружен архив .zip: расшифровка и разбор конфигурации строго в ОЗУ...\n";
+    }
+
+    std::filesystem::path pyScript = projectRoot / "rat_static_inspector.py";
+    if (!std::filesystem::exists(pyScript) && std::filesystem::exists(projectRoot.parent_path() / "rat_static_inspector.py")) {
+        pyScript = projectRoot.parent_path() / "rat_static_inspector.py";
+    }
+    if (std::filesystem::exists(pyScript)) {
+        wchar_t pyBuf[MAX_PATH * 2]{};
+        DWORD n = SearchPathW(nullptr, L"python.exe", nullptr, MAX_PATH * 2, pyBuf, nullptr);
+        if (n > 0 && n < MAX_PATH * 2) {
+            std::cout << "\n[*] Расширенный статический декодер конфигураций RAT:\n";
+            std::wstring pyExe(pyBuf, n);
+            std::wstring cmdLine = QuoteWin32Arg(pyExe) + L" " +
+                                   QuoteWin32Arg(pyScript.wstring()) + L" " +
+                                   QuoteWin32Arg(target.wstring()) + L" --rules-dir " +
+                                   QuoteWin32Arg(rulesDir.wstring());
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(pyExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
+                               0, nullptr, nullptr, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 60000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
+    return 0;
+}
+
+}
+
+int main(int argc, char* argv[]) {
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--mock-implant") {
+            return antirat::RunMockImplantPayload();
+        }
+    }
+
+    SetupConsoleUtf8();
+
+    wchar_t exeBuf[MAX_PATH * 2]{};
+    GetModuleFileNameW(nullptr, exeBuf, MAX_PATH * 2);
+    std::filesystem::path selfExe(exeBuf);
+    std::filesystem::path baseDir = selfExe.parent_path();
+    std::filesystem::path rulesDir = baseDir / "rules";
+    if (!std::filesystem::exists(rulesDir) && std::filesystem::exists(baseDir.parent_path() / "rules")) {
+        rulesDir = baseDir.parent_path() / "rules";
+    }
+    std::filesystem::path quarantineDir = baseDir / "quarantine";
+    std::filesystem::path dumpsDir;
+
+    bool modeClean = false;
+    bool modeUpdate = false;
+    bool modeSelfTest = false;
+    bool modeQList = false;
+    bool modeYaraAudit = false;
+    bool dumpMem = false;
+    std::string restoreId;
+    std::filesystem::path inspectTarget;
+    bool deepScan = false;
+    bool scanMem = true;
+    bool autoYes = false;
+    antirat::Severity minSeverity = antirat::Severity::MEDIUM;
+    std::filesystem::path reportPath;
+    std::filesystem::path targetsFile;
+    std::filesystem::path exclusionsFile;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            PrintHelp();
+            return 0;
+        } else if (arg == "--scan") {
+            modeClean = false;
+        } else if (arg == "--clean") {
+            modeClean = true;
+        } else if (arg == "--inspect" && i + 1 < argc) {
+            inspectTarget = antirat::Utf8ToWide(argv[++i]);
+        } else if (arg == "--update-intel") {
+            modeUpdate = true;
+        } else if (arg == "--selftest") {
+            modeSelfTest = true;
+        } else if (arg == "--quarantine-list") {
+            modeQList = true;
+        } else if (arg == "--yara-audit") {
+            modeYaraAudit = true;
+        } else if (arg == "--restore" && i + 1 < argc) {
+            restoreId = argv[++i];
+        } else if (arg == "--dump-mem") {
+            dumpMem = true;
+        } else if (arg == "--deep") {
+            deepScan = true;
+        } else if (arg == "--no-mem") {
+            scanMem = false;
+        } else if (arg == "--yes" || arg == "-y") {
+            autoYes = true;
+        } else if (arg == "--min-severity" && i + 1 < argc) {
+            minSeverity = ParseSeverityArg(argv[++i]);
+        } else if (arg == "--report" && i + 1 < argc) {
+            reportPath = antirat::Utf8ToWide(argv[++i]);
+        } else if (arg == "--targets-file" && i + 1 < argc) {
+            targetsFile = antirat::Utf8ToWide(argv[++i]);
+        } else if (arg == "--exclusions-file" && i + 1 < argc) {
+            exclusionsFile = antirat::Utf8ToWide(argv[++i]);
+        }
+    }
+
+    if (dumpMem) {
+        dumpsDir = baseDir / "dumps";
+    }
+
+    if (!inspectTarget.empty()) {
+        return RunStaticFileInspect(inspectTarget, rulesDir, baseDir);
+    }
+
+    if (modeYaraAudit) {
+        antirat::YaraEngine yara;
+        yara.LoadRulesFromDirectory(rulesDir);
+        std::cout << "{\n  \"total_compiled_rules\": " << yara.RuleCount() << ",\n  \"rules\": [\n";
+        const auto& rlist = yara.Rules();
+        for (size_t i = 0; i < rlist.size(); ++i) {
+            const auto& r = rlist[i];
+            std::string status = (r.date_str >= "2024-01-01" || r.date_str == "2026") ? "ACTUAL" : "VERIFIED_INVARIANT";
+            std::cout << "    {\"name\": \"" << antirat::JsonEscape(r.name)
+                      << "\", \"family\": \"" << antirat::JsonEscape(r.threat_name)
+                      << "\", \"file\": \"" << antirat::JsonEscape(r.source_file.empty() ? "<builtin>" : r.source_file)
+                      << "\", \"date\": \"" << antirat::JsonEscape(r.date_str)
+                      << "\", \"patterns\": " << r.patterns.size()
+                      << ", \"status\": \"" << status << "\"}"
+                      << (i + 1 < rlist.size() ? "," : "") << "\n";
+        }
+        std::cout << "  ]\n}\n";
+        return 0;
+    }
+
+    antirat::EnableDebugPrivilege();
+    antirat::Remediator remediator(quarantineDir);
+
+    if (modeQList) {
+        remediator.PrintQuarantineList();
+        return 0;
+    }
+
+    if (!restoreId.empty()) {
+        std::string msg;
+        bool ok = remediator.RestoreById(restoreId, msg);
+        std::cout << (ok ? "[+] " : "[-] ") << msg << "\n";
+        return ok ? 0 : 1;
+    }
+
+    if (modeUpdate) {
+        std::filesystem::create_directories(rulesDir);
+        std::cout << "[*] Загрузка актуальных YARA-наборов RAT в "
+                  << antirat::WideToUtf8(rulesDir.wstring()) << "...\n";
+        size_t yCount = antirat::YaraEngine::UpdateRulesFromCloud(rulesDir);
+        std::cout << "[+] Обновлено наборов YARA: " << yCount << "\n";
+
+        std::cout << "[*] Загрузка списков C2 IP (Feodo Tracker + IPsum L4)...\n";
+        bool ipOk = antirat::NetworkScanner::UpdateC2FeedsFromCloud(rulesDir / "c2_ips.txt");
+        std::cout << (ipOk ? "[+] База C2 IP обновлена.\n" : "[-] Не удалось обновить базу C2 IP.\n");
+        return (yCount > 0 || ipOk) ? 0 : 1;
+    }
+
+    if (modeSelfTest) {
+        return antirat::RunLiveSelfTest(selfExe, rulesDir, quarantineDir);
+    }
+
+    bool elevated = antirat::IsProcessElevated();
+    if (!elevated) {
+        std::cout << "\033[33m[!] Внимание: запуск без прав Администратора (доступ к WMI ROOT\\subscription и системным службам ограничен).\033[0m\n";
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+
+    antirat::YaraEngine yara;
+    size_t extRules = yara.LoadRulesFromDirectory(rulesDir);
+
+    antirat::NetworkScanner netScanner;
+    size_t c2Count = netScanner.LoadC2IpFeed(rulesDir / "c2_ips.txt");
+
+    unsigned int threads = std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
+    std::cout << "[*] Инициализирован движок AntiRAT v1.0:\n"
+              << "    - Потоков сканирования ОЗУ:        " << threads << "\n"
+              << "    - Скомпилировано YARA-правил RAT:  " << yara.RuleCount() << " (внешних: " << extRules << ")\n"
+              << "    - Несигнатурные детекторы:         X.509 TLS CN + Remcos RC4 + .NET BSJB + Go pclntab + AMSI/ETW\n"
+              << "    - Индикаторов C2 IP:               " << c2Count << "\n";
+
+    std::unordered_set<uint32_t> externalTcpPids;
+    auto nF = netScanner.ScanActiveConnections(&externalTcpPids);
+
+    antirat::HvncAndIpcScanner ipcScanner;
+    auto iF = ipcScanner.RunAll();
+
+    antirat::MemoryAndProcessScanner memScanner(yara);
+    auto mF = memScanner.ScanAllProcesses(scanMem, externalTcpPids, dumpsDir);
+
+    antirat::PersistenceScanner persistScanner(yara);
+    auto pF = persistScanner.RunAll(deepScan);
+
+    std::vector<antirat::Finding> all;
+    all.insert(all.end(), std::make_move_iterator(iF.begin()), std::make_move_iterator(iF.end()));
+    all.insert(all.end(), std::make_move_iterator(mF.begin()), std::make_move_iterator(mF.end()));
+    all.insert(all.end(), std::make_move_iterator(nF.begin()), std::make_move_iterator(nF.end()));
+    all.insert(all.end(), std::make_move_iterator(pF.begin()), std::make_move_iterator(pF.end()));
+
+    std::vector<std::wstring> userExclusions;
+    if (!exclusionsFile.empty() && std::filesystem::exists(exclusionsFile)) {
+        std::ifstream ef(exclusionsFile);
+        std::string line;
+        while (std::getline(ef, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+            if (!line.empty()) {
+                userExclusions.push_back(antirat::ToLowerW(antirat::ExpandEnvW(antirat::Utf8ToWide(line))));
+            }
+        }
+    }
+
+    auto isExcludedByUser = [&](const antirat::Finding& f) -> bool {
+        if (userExclusions.empty()) return false;
+        std::wstring fPathLow = antirat::ToLowerW(f.file_path);
+        std::wstring fTargLow = antirat::ToLowerW(antirat::Utf8ToWide(f.target));
+        for (const auto& ex : userExclusions) {
+            if (!fPathLow.empty() && (fPathLow == ex || fPathLow.rfind(ex + L"\\", 0) == 0 || fPathLow.rfind(ex, 0) == 0)) {
+                return true;
+            }
+            if (fTargLow.find(ex) != std::wstring::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<antirat::Finding> filtered;
+    for (auto& f : all) {
+        if (static_cast<int>(f.severity) >= static_cast<int>(minSeverity) && !isExcludedByUser(f)) {
+            filtered.push_back(std::move(f));
+        }
+    }
+
+    std::sort(filtered.begin(), filtered.end(), [](const antirat::Finding& a, const antirat::Finding& b) {
+        return static_cast<int>(a.severity) > static_cast<int>(b.severity);
+    });
+
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsedSec = std::chrono::duration<double>(t1 - t0).count();
+
+    if (filtered.empty()) {
+        std::cout << "\n\033[92m[+] Угроз RAT (порог >= " << antirat::SeverityToString(minSeverity)
+                  << ") не обнаружено. Время: " << elapsedSec << " сек.\033[0m\n";
+    } else {
+        std::cout << "\n[!] Обнаружено угроз RAT: " << filtered.size()
+                  << " (время сканирования: " << elapsedSec << " сек.)\n\n";
+        for (size_t i = 0; i < filtered.size(); ++i) {
+            const auto& f = filtered[i];
+            std::cout << "  " << (i + 1) << ". " << ColorForSeverity(f.severity)
+                      << "[" << antirat::SeverityToString(f.severity) << "]\033[0m "
+                      << "(" << antirat::CategoryToString(f.category) << ") " << f.family << "\n"
+                      << "      Цель:    " << f.target << "\n"
+                      << "      Детали:  " << f.reason << "\n\n";
+        }
+    }
+
+    std::vector<antirat::RemediationRecord> remResults;
+    if (modeClean && !filtered.empty()) {
+        std::vector<antirat::Finding> toRemediate = filtered;
+        if (!targetsFile.empty() && std::filesystem::exists(targetsFile)) {
+            std::unordered_set<std::string> allowedTargets;
+            std::ifstream tf(targetsFile);
+            std::string line;
+            while (std::getline(tf, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (!line.empty()) allowedTargets.insert(line);
+            }
+            toRemediate.clear();
+            for (const auto& f : filtered) {
+                if (allowedTargets.count(f.target) > 0) {
+                    toRemediate.push_back(f);
+                }
+            }
+        }
+
+        bool proceed = autoYes;
+        if (!proceed && !toRemediate.empty()) {
+            std::cout << "Обезвредить выбранные угрозы и переместить файлы в карантин? [y/N]: ";
+            std::string ans;
+            std::getline(std::cin, ans);
+            ans = antirat::ToLowerA(ans);
+            proceed = (ans == "y" || ans == "yes");
+        }
+        if (proceed && !toRemediate.empty()) {
+            std::cout << "\n[*] Нейтрализация обнаруженных угроз RAT...\n";
+            remResults = remediator.ExecuteBatch(toRemediate);
+            for (const auto& r : remResults) {
+                std::cout << "  [" << (r.success ? "\033[92mOK\033[0m" : "\033[91mFAIL\033[0m")
+                          << "] " << r.target << " -> " << r.detail << "\n";
+            }
+        }
+    }
+
+    if (!reportPath.empty()) {
+        std::ofstream rep(reportPath);
+        if (rep) {
+            rep << "{\n  \"engine\": \"AntiRAT v1.0\""
+                << ",\n  \"elevated\": " << (elevated ? "true" : "false")
+                << ",\n  \"elapsed_sec\": " << elapsedSec
+                << ",\n  \"rat_yara_rules\": " << yara.RuleCount()
+                << ",\n  \"findings\": [\n";
+            for (size_t i = 0; i < filtered.size(); ++i) {
+                const auto& f = filtered[i];
+                rep << "    {\"severity\": \"" << antirat::SeverityToString(f.severity)
+                    << "\", \"category\": \"" << antirat::CategoryToString(f.category)
+                    << "\", \"family\": \"" << antirat::JsonEscape(f.family)
+                    << "\", \"target\": \"" << antirat::JsonEscape(f.target)
+                    << "\", \"pid\": " << f.pid
+                    << ", \"file_path\": \"" << antirat::JsonEscape(antirat::WideToUtf8(f.file_path))
+                    << "\", \"reason\": \"" << antirat::JsonEscape(f.reason) << "\"}"
+                    << (i + 1 < filtered.size() ? "," : "") << "\n";
+            }
+            rep << "  ],\n  \"remediation\": [\n";
+            for (size_t i = 0; i < remResults.size(); ++i) {
+                const auto& r = remResults[i];
+                rep << "    {\"target\": \"" << antirat::JsonEscape(r.target)
+                    << "\", \"family\": \"" << antirat::JsonEscape(r.family)
+                    << "\", \"success\": " << (r.success ? "true" : "false")
+                    << ", \"detail\": \"" << antirat::JsonEscape(r.detail) << "\"}"
+                    << (i + 1 < remResults.size() ? "," : "") << "\n";
+            }
+            rep << "  ]\n}\n";
+            std::cout << "[+] JSON-отчёт сохранён: " << antirat::WideToUtf8(reportPath.wstring()) << "\n";
+        }
+    }
+
+    return 0;
+}

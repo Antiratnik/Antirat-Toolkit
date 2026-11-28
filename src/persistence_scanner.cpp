@@ -1,0 +1,991 @@
+#include "persistence_scanner.hpp"
+#include "pe_trust.hpp"
+#include "structural_detector.hpp"
+#include <objbase.h>
+#include <wbemidl.h>
+#include <cstring>
+#include <fstream>
+#include <regex>
+
+namespace antirat {
+
+namespace {
+
+std::wstring ReadTextFileAutoEncoding(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary | std::ios::ate);
+    if (!in) return {};
+    std::streamsize sz = in.tellg();
+    if (sz <= 2 || sz > 1024 * 1024) return {};
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf((size_t)sz);
+    if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) return {};
+
+    if (buf[0] == 0xFF && buf[1] == 0xFE) {
+        size_t wchars = (buf.size() - 2) / 2;
+        std::wstring out(wchars, L'\0');
+        std::memcpy(out.data(), buf.data() + 2, wchars * 2);
+        return out;
+    }
+    return Utf8ToWide(std::string(reinterpret_cast<const char*>(buf.data()), buf.size()));
+}
+
+std::wstring ExtractXmlTagW(const std::wstring& xml, const std::wstring& tag) {
+    std::wstring openT = L"<" + tag + L">";
+    std::wstring closeT = L"</" + tag + L">";
+    size_t p1 = xml.find(openT);
+    if (p1 == std::wstring::npos) return {};
+    p1 += openT.size();
+    size_t p2 = xml.find(closeT, p1);
+    if (p2 == std::wstring::npos) return {};
+    std::wstring val = xml.substr(p1, p2 - p1);
+    while (!val.empty() && (val.front() == L' ' || val.front() == L'\r' || val.front() == L'\n' || val.front() == L'\t'))
+        val.erase(val.begin());
+    while (!val.empty() && (val.back() == L' ' || val.back() == L'\r' || val.back() == L'\n' || val.back() == L'\t'))
+        val.pop_back();
+    return val;
+}
+
+std::wstring GetWmiPropStr(IWbemClassObject* obj, const wchar_t* prop) {
+    VARIANT vt{};
+    VariantInit(&vt);
+    std::wstring res;
+    if (SUCCEEDED(obj->Get(prop, 0, &vt, nullptr, nullptr))) {
+        if (vt.vt == VT_BSTR && vt.bstrVal) {
+            res.assign(vt.bstrVal);
+        }
+    }
+    VariantClear(&vt);
+    return res;
+}
+
+}
+
+PersistenceScanner::PersistenceScanner(const YaraEngine& yara) : yara_(yara) {}
+
+std::vector<Finding> PersistenceScanner::RunAll(bool deep_drop_scan) const {
+    std::vector<Finding> out;
+    ScanRegistryAutoruns(out);
+    ScanWinlogonAndIFEO(out);
+    ScanComAndUacBypassHijacks(out);
+    ScanWebRatAndLiberiumFootprints(out);
+    ScanWmiRatSubscriptions(out);
+    ScanDefenderTampering(out);
+    ScanWindowsServices(out);
+    ScanScheduledTasksXml(out);
+    ScanStartupFolders(out);
+    ScanRemovableUsbWorms(out);
+    ScanHostsFile(out);
+    if (deep_drop_scan) {
+        ScanDropDirectoriesYara(out);
+    }
+    return out;
+}
+
+void PersistenceScanner::ScanRegistryAutoruns(std::vector<Finding>& out) const {
+    struct RegTarget { HKEY hive; const wchar_t* hive_name; const wchar_t* subkey; };
+    static const RegTarget targets[] = {
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"}
+    };
+
+    static const std::regex cmdSuspicious(
+        R"((powershell(\.exe)?\s+.*(-enc|-w\s+hidden|-windowstyle\s+hidden).*(downloadstring|frombase64string|iex\s*\()|(mshta|regsvr32)(\.exe)?\s+.*(http://|https://)|ANTIRAT_SELFTEST))",
+        std::regex::icase
+    );
+
+    for (const auto& rt : targets) {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(rt.hive, rt.subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) continue;
+
+        DWORD idx = 0;
+        while (true) {
+            wchar_t valName[512]{};
+            DWORD valNameLen = 511;
+            DWORD type = 0;
+            BYTE dataBuf[4096]{};
+            DWORD dataLen = sizeof(dataBuf) - sizeof(wchar_t);
+
+            LONG st = RegEnumValueW(hKey, idx++, valName, &valNameLen, nullptr, &type, dataBuf, &dataLen);
+            if (st != ERROR_SUCCESS) break;
+            if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
+
+            std::wstring valData(reinterpret_cast<wchar_t*>(dataBuf));
+            std::string valUtf8 = WideToUtf8(valData);
+            std::string regTargetStr = WideToUtf8(rt.hive_name) + "\\" + WideToUtf8(rt.subkey) + "\\" + WideToUtf8(valName);
+
+            if (std::regex_search(valUtf8, cmdSuspicious)) {
+                Finding f;
+                f.category = Category::REGISTRY_PERSIST;
+                f.severity = Severity::HIGH;
+                f.family = "RAT.Persistence.RegistryStager";
+                f.target = regTargetStr;
+                f.reason = "Скрытая команда запуска загрузчика RAT в автозагрузке: " + valUtf8;
+                f.reg_hive = rt.hive_name;
+                f.reg_subkey = rt.subkey;
+                f.reg_value = valName;
+                std::wstring exe = ExtractExecutableFromCommandW(valData);
+                if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) {
+                    f.file_path = exe;
+                }
+                out.push_back(std::move(f));
+                continue;
+            }
+
+            std::wstring exePath = ExtractExecutableFromCommandW(valData);
+            if (!exePath.empty() && !IsLegitWindowsSystemPath(exePath) && std::filesystem::exists(exePath)) {
+                PEAnalysis pe = AnalyzePEFile(exePath);
+                bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
+                if (!isUnsigned) continue;
+
+                if (auto stHit = StructuralRatDetector::AnalyzeFile(exePath); stHit.matched) {
+                    Finding f;
+                    f.category = Category::REGISTRY_PERSIST;
+                    f.severity = Severity::CRITICAL;
+                    f.family = stHit.family;
+                    f.target = regTargetStr;
+                    f.reason = "Автозагрузка запускает RAT (" + stHit.detail + "): " + WideToUtf8(exePath);
+                    f.reg_hive = rt.hive_name;
+                    f.reg_subkey = rt.subkey;
+                    f.reg_value = valName;
+                    f.file_path = exePath;
+                    out.push_back(std::move(f));
+                    continue;
+                }
+
+                auto yaraHits = yara_.ScanFile(exePath);
+                if (!yaraHits.empty()) {
+                    Finding f;
+                    f.category = Category::REGISTRY_PERSIST;
+                    f.severity = Severity::CRITICAL;
+                    f.family = yaraHits[0].threat_name;
+                    f.target = regTargetStr;
+                    f.reason = "Автозагрузка запускает RAT (" + yaraHits[0].rule_name + "): " + WideToUtf8(exePath);
+                    f.reg_hive = rt.hive_name;
+                    f.reg_subkey = rt.subkey;
+                    f.reg_value = valName;
+                    f.file_path = exePath;
+                    out.push_back(std::move(f));
+                    continue;
+                }
+
+                std::wstring exeLow = ToLowerW(exePath);
+                bool isWebRatExplorerDir = (exeLow.find(L"\\appdata\\local\\microsoft\\windows\\explorer\\") != std::wstring::npos);
+                if (isWebRatExplorerDir || pe.has_koivm_section || pe.has_critical_proc_import) {
+                    Finding f;
+                    f.category = Category::REGISTRY_PERSIST;
+                    f.severity = Severity::CRITICAL;
+                    f.family = isWebRatExplorerDir ? "Windows.RAT.WebRAT_v2" : "RAT.Persistence.ProtectedImplant";
+                    f.target = regTargetStr;
+                    f.reason = "Вредоносный модуль в автозагрузке реестра: " + WideToUtf8(exePath);
+                    f.reg_hive = rt.hive_name;
+                    f.reg_subkey = rt.subkey;
+                    f.reg_value = valName;
+                    f.file_path = exePath;
+                    out.push_back(std::move(f));
+                }
+            }
+        }
+        RegCloseKey(hKey);
+    }
+}
+
+void PersistenceScanner::ScanWinlogonAndIFEO(std::vector<Finding>& out) const {
+    const wchar_t* wlSubkey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+    HKEY hWl = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, wlSubkey, 0, KEY_READ, &hWl) == ERROR_SUCCESS) {
+        wchar_t buf[2048]{};
+        DWORD sz = sizeof(buf) - sizeof(wchar_t), vtype = 0;
+        if (RegQueryValueExW(hWl, L"Shell", nullptr, &vtype, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS &&
+            (vtype == REG_SZ || vtype == REG_EXPAND_SZ)) {
+            std::wstring shellVal = ToLowerW(buf);
+            if (shellVal != L"explorer.exe" && shellVal != L"c:\\windows\\explorer.exe" && !shellVal.empty()) {
+                Finding f;
+                f.category = Category::REGISTRY_PERSIST;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.Winlogon.ShellHijack";
+                f.target = "HKLM\\" + WideToUtf8(wlSubkey) + "\\Shell";
+                f.reason = "Подмена системной оболочки Winlogon Shell: " + WideToUtf8(buf);
+                f.reg_hive = L"HKLM";
+                f.reg_subkey = wlSubkey;
+                f.reg_value = L"Shell";
+                f.reg_restore_default = L"explorer.exe";
+                out.push_back(std::move(f));
+            }
+        }
+
+        wchar_t ubuf[2048]{};
+        DWORD usz = sizeof(ubuf) - sizeof(wchar_t), utype = 0;
+        if (RegQueryValueExW(hWl, L"Userinit", nullptr, &utype, reinterpret_cast<LPBYTE>(ubuf), &usz) == ERROR_SUCCESS &&
+            (utype == REG_SZ || utype == REG_EXPAND_SZ)) {
+            std::wstring uval = ToLowerW(ubuf);
+            while (!uval.empty() && (uval.back() == L' ' || uval.back() == L',')) uval.pop_back();
+            if (uval != L"c:\\windows\\system32\\userinit.exe" && uval != L"userinit.exe" && !uval.empty()) {
+                Finding f;
+                f.category = Category::REGISTRY_PERSIST;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.Winlogon.UserinitHijack";
+                f.target = "HKLM\\" + WideToUtf8(wlSubkey) + "\\Userinit";
+                f.reason = "Внедрение сторонней команды в Winlogon Userinit: " + WideToUtf8(ubuf);
+                f.reg_hive = L"HKLM";
+                f.reg_subkey = wlSubkey;
+                f.reg_value = L"Userinit";
+                f.reg_restore_default = L"C:\\Windows\\system32\\userinit.exe,";
+                out.push_back(std::move(f));
+            }
+        }
+        RegCloseKey(hWl);
+    }
+
+    static const wchar_t* guardedTools[] = {
+        L"taskmgr.exe", L"regedit.exe", L"cmd.exe", L"powershell.exe",
+        L"msconfig.exe", L"MsMpEng.exe", L"SecurityHealthSystray.exe", L"avp.exe"
+    };
+    const std::wstring ifeoBase = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\";
+    for (const wchar_t* tool : guardedTools) {
+        std::wstring sub = ifeoBase + tool;
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            wchar_t dbg[1024]{};
+            DWORD sz = sizeof(dbg) - sizeof(wchar_t), dtype = 0;
+            if (RegQueryValueExW(hKey, L"Debugger", nullptr, &dtype, reinterpret_cast<LPBYTE>(dbg), &sz) == ERROR_SUCCESS &&
+                (dtype == REG_SZ || dtype == REG_EXPAND_SZ) && dbg[0] != L'\0') {
+                Finding f;
+                f.category = Category::REGISTRY_PERSIST;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.IFEO_DebuggerHijack";
+                f.target = "HKLM\\" + WideToUtf8(sub) + "\\Debugger";
+                f.reason = "Перехват запуска " + WideToUtf8(tool) + " через ключ Debugger=" + WideToUtf8(dbg);
+                f.reg_hive = L"HKLM";
+                f.reg_subkey = sub;
+                f.reg_value = L"Debugger";
+                out.push_back(std::move(f));
+            }
+            RegCloseKey(hKey);
+        }
+    }
+}
+
+void PersistenceScanner::ScanComAndUacBypassHijacks(std::vector<Finding>& out) const {
+    struct UacKey { const wchar_t* tree_root; const wchar_t* cmd_subkey; const char* desc; };
+    static const UacKey uacTargets[] = {
+        {L"Software\\Classes\\ms-settings", L"Software\\Classes\\ms-settings\\Shell\\Open\\command", "fodhelper/computerdefaults UAC Bypass"},
+        {L"Software\\Classes\\mscfile", L"Software\\Classes\\mscfile\\shell\\open\\command", "eventvwr/CompMgmtLauncher UAC Bypass"},
+        {L"Software\\Classes\\Launcher.SystemSettings", L"Software\\Classes\\Launcher.SystemSettings\\Shell\\Open\\Command", "SystemSettings UAC Bypass"}
+    };
+
+    for (const auto& uk : uacTargets) {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, uk.cmd_subkey, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            wchar_t cmdBuf[2048]{};
+            DWORD sz = sizeof(cmdBuf) - sizeof(wchar_t), vtype = 0;
+            if (RegQueryValueExW(hKey, nullptr, nullptr, &vtype, reinterpret_cast<LPBYTE>(cmdBuf), &sz) == ERROR_SUCCESS &&
+                (vtype == REG_SZ || vtype == REG_EXPAND_SZ) && cmdBuf[0] != L'\0') {
+                Finding f;
+                f.category = Category::COM_UAC_HIJACK;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.UACBypass_RegistryHijack";
+                f.target = "HKCU\\" + WideToUtf8(uk.cmd_subkey);
+                f.reason = std::string("Обнаружен перехват обхода UAC (") + uk.desc + "): " + WideToUtf8(cmdBuf);
+                f.reg_hive = L"HKCU";
+                f.reg_subkey = uk.tree_root;
+                f.reg_delete_entire_key = true;
+                std::wstring exe = ExtractExecutableFromCommandW(cmdBuf);
+                if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) {
+                    f.file_path = exe;
+                }
+                out.push_back(std::move(f));
+            }
+            RegCloseKey(hKey);
+        }
+    }
+
+    HKEY hEnv = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_READ, &hEnv) == ERROR_SUCCESS) {
+        wchar_t wdir[1024]{};
+        DWORD sz = sizeof(wdir) - sizeof(wchar_t), vtype = 0;
+        if (RegQueryValueExW(hEnv, L"windir", nullptr, &vtype, reinterpret_cast<LPBYTE>(wdir), &sz) == ERROR_SUCCESS &&
+            (vtype == REG_SZ || vtype == REG_EXPAND_SZ) && wdir[0] != L'\0' && ToLowerW(wdir) != L"c:\\windows") {
+            Finding f;
+            f.category = Category::COM_UAC_HIJACK;
+            f.severity = Severity::CRITICAL;
+            f.family = "RAT.SilentCleanup_UACBypass";
+            f.target = "HKCU\\Environment\\windir";
+            f.reason = "Подмена переменной HKCU\\Environment\\windir (обход UAC через SilentCleanup): " + WideToUtf8(wdir);
+            f.reg_hive = L"HKCU";
+            f.reg_subkey = L"Environment";
+            f.reg_value = L"windir";
+            out.push_back(std::move(f));
+        }
+        RegCloseKey(hEnv);
+    }
+
+    const wchar_t* clsidRoot = L"Software\\Classes\\CLSID";
+    HKEY hClsid = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, clsidRoot, 0, KEY_READ, &hClsid) == ERROR_SUCCESS) {
+        DWORD idx = 0;
+        wchar_t guidBuf[128]{};
+        DWORD guidLen = 127;
+        while (RegEnumKeyExW(hClsid, idx++, guidBuf, &guidLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            std::wstring guidStr(guidBuf, guidLen);
+            guidLen = 127;
+
+            for (const wchar_t* srvKind : {L"InprocServer32", L"LocalServer32"}) {
+                std::wstring sub = std::wstring(clsidRoot) + L"\\" + guidStr + L"\\" + srvKind;
+                HKEY hSrv = nullptr;
+                if (RegOpenKeyExW(HKEY_CURRENT_USER, sub.c_str(), 0, KEY_READ, &hSrv) == ERROR_SUCCESS) {
+                    wchar_t targetBuf[2048]{};
+                    DWORD tsz = sizeof(targetBuf) - sizeof(wchar_t), vtype = 0;
+                    if (RegQueryValueExW(hSrv, nullptr, nullptr, &vtype, reinterpret_cast<LPBYTE>(targetBuf), &tsz) == ERROR_SUCCESS &&
+                        (vtype == REG_SZ || vtype == REG_EXPAND_SZ)) {
+                        std::wstring bin = ExtractExecutableFromCommandW(targetBuf);
+                        if (!bin.empty() && IsUserWritableSuspiciousPath(bin) && std::filesystem::exists(bin)) {
+                            std::wstring binLow = ToLowerW(bin);
+                            bool inTempOrExplorer = (binLow.find(L"\\appdata\\local\\temp\\") != std::wstring::npos ||
+                                                     binLow.find(L"c:\\windows\\temp\\") != std::wstring::npos ||
+                                                     binLow.find(L"\\appdata\\local\\microsoft\\windows\\explorer\\") != std::wstring::npos);
+                            auto yHits = yara_.ScanFile(bin);
+                            auto stHit = StructuralRatDetector::AnalyzeFile(bin);
+                            PEAnalysis pe = AnalyzePEFile(bin);
+                            bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
+                            if (!yHits.empty() || stHit.matched || (isUnsigned && (inTempOrExplorer || pe.has_koivm_section))) {
+                                Finding f;
+                                f.category = Category::COM_UAC_HIJACK;
+                                f.severity = Severity::CRITICAL;
+                                f.family = !yHits.empty() ? yHits[0].threat_name : (stHit.matched ? stHit.family : "RAT.COM_CLSID_Hijack");
+                                f.target = "HKCU\\" + WideToUtf8(sub) + " -> " + WideToUtf8(bin);
+                                f.reason = "Перехват системного COM-объекта CLSID вредоносным модулем";
+                                f.reg_hive = L"HKCU";
+                                f.reg_subkey = std::wstring(clsidRoot) + L"\\" + guidStr;
+                                f.reg_delete_entire_key = true;
+                                f.file_path = bin;
+                                out.push_back(std::move(f));
+                            }
+                        }
+                    }
+                    RegCloseKey(hSrv);
+                }
+            }
+        }
+        RegCloseKey(hClsid);
+    }
+}
+
+void PersistenceScanner::ScanWebRatAndLiberiumFootprints(std::vector<Finding>& out) const {
+    std::filesystem::path explorerCacheDir = ExpandEnvW(L"%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer");
+    std::error_code ec;
+    if (std::filesystem::exists(explorerCacheDir, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(explorerCacheDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::wstring ext = ToLowerW(entry.path().extension().wstring());
+            if (ext == L".exe" || ext == L".dll" || ext == L".scr") {
+                DWORD attrs = GetFileAttributesW(entry.path().c_str());
+                bool hiddenSys = (attrs != INVALID_FILE_ATTRIBUTES) &&
+                                 ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0);
+                Finding f;
+                f.category = Category::STARTUP_FILE;
+                f.severity = Severity::CRITICAL;
+                f.family = "Windows.RAT.WebRAT_v2";
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = std::string("Исполняемый файл в системном кэше иконок Explorer (точка установки WebRAT v2.0.0") +
+                           (hiddenSys ? ", атрибуты HIDDEN+SYSTEM)" : ")");
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+            }
+        }
+    }
+
+    std::filesystem::path tempDir = ExpandEnvW(L"%TEMP%");
+    if (std::filesystem::exists(tempDir, ec)) {
+        std::filesystem::path wrLog = tempDir / L"wruntime.log";
+        bool hasWebRatLog = std::filesystem::exists(wrLog, ec);
+        if (hasWebRatLog) {
+            std::ifstream lf(wrLog);
+            std::string firstLine;
+            std::getline(lf, firstLine);
+            Finding f;
+            f.category = Category::RAT_STAGING_ARTIFACT;
+            f.severity = Severity::CRITICAL;
+            f.family = "Windows.RAT.WebRAT_v2";
+            f.target = WideToUtf8(wrLog.wstring());
+            f.reason = "Обнаружен лог импланта WebRAT v2.0.0: " + firstLine.substr(0, 140);
+            f.file_path = wrLog.wstring();
+            out.push_back(std::move(f));
+        }
+
+        for (const auto& entry : std::filesystem::directory_iterator(tempDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::wstring fnLow = ToLowerW(entry.path().filename().wstring());
+            bool matchArtifact = false;
+            std::string artDesc;
+
+            if (fnLow == L"wrabe_active.json" || (fnLow.rfind(L"abe_payload", 0) == 0 && fnLow.ends_with(L".dll"))) {
+                matchArtifact = true;
+                artDesc = "Модуль инжекта для обхода Chrome App-Bound Encryption (WebRAT v2.0.0)";
+            } else if (fnLow.rfind(L"webr_", 0) == 0 && fnLow.ends_with(L"_astl")) {
+                matchArtifact = true;
+                artDesc = "Маркер стиллера WebRAT v2.0.0 (*_astl)";
+            } else if (fnLow == L"kl.dat" && hasWebRatLog) {
+                matchArtifact = true;
+                artDesc = "Файл перехваченных нажатий кейлоггера WebRAT (kl.dat)";
+            }
+
+            if (matchArtifact) {
+                Finding f;
+                f.category = Category::RAT_STAGING_ARTIFACT;
+                f.severity = Severity::HIGH;
+                f.family = "Windows.RAT.WebRAT_v2";
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = artDesc;
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+            }
+        }
+    }
+
+    const wchar_t* crashSubkey = L"SOFTWARE\\Google\\CrashReports";
+    for (auto [hive, hName] : {std::pair{HKEY_LOCAL_MACHINE, L"HKLM"}, std::pair{HKEY_CURRENT_USER, L"HKCU"}}) {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(hive, crashSubkey, 0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
+            DWORD idx = 0;
+            while (true) {
+                wchar_t vName[256]{};
+                DWORD vLen = 255, type = 0;
+                BYTE prefixBuf[32]{};
+                DWORD pLen = sizeof(prefixBuf) - 2;
+                LONG st = RegEnumValueW(hKey, idx++, vName, &vLen, nullptr, &type, prefixBuf, &pLen);
+                if (st != ERROR_SUCCESS && st != ERROR_MORE_DATA) break;
+                if (type != REG_SZ) continue;
+
+                std::wstring vn(vName, vLen);
+                if ((vn.rfind(L"ao", 0) == 0 || vn.rfind(L"oa", 0) == 0) &&
+                    prefixBuf[0] == 'D' && prefixBuf[1] == 0 && prefixBuf[2] == 'x' && prefixBuf[3] == 0) {
+                    Finding f;
+                    f.category = Category::REGISTRY_PERSIST;
+                    f.severity = Severity::CRITICAL;
+                    f.family = "Windows.RAT.Liberium_Intelix";
+                    f.target = WideToUtf8(hName) + "\\" + WideToUtf8(crashSubkey) + "\\" + WideToUtf8(vn);
+                    f.reason = "Бесфайловый .NET плагин RAT (Liberium/Intelix), зашифрованный XOR(66)+Base64 в Google\\CrashReports";
+                    f.reg_hive = hName;
+                    f.reg_subkey = crashSubkey;
+                    f.reg_value = vn;
+                    out.push_back(std::move(f));
+                }
+            }
+            RegCloseKey(hKey);
+        }
+    }
+
+    std::filesystem::path etcDir = L"C:\\Windows\\System32\\drivers\\etc";
+    if (std::filesystem::exists(etcDir, ec)) {
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 etcDir, std::filesystem::directory_options::skip_permission_denied, ec);
+             it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            std::wstring ext = ToLowerW(it->path().extension().wstring());
+            if (ext == L".exe" || ext == L".dll" || ext == L".scr") {
+                Finding f;
+                f.category = Category::STARTUP_FILE;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.DriversEtc_HiddenDrop";
+                f.target = WideToUtf8(it->path().wstring());
+                f.reason = "Исполняемый файл внутри System32\\drivers\\etc";
+                f.file_path = it->path().wstring();
+                out.push_back(std::move(f));
+            }
+        }
+    }
+}
+
+void PersistenceScanner::ScanWmiRatSubscriptions(std::vector<Finding>& out) const {
+    HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool needUninit = SUCCEEDED(hrInit);
+    CoInitializeSecurity(nullptr, -1, nullptr, nullptr, RPC_C_AUTHN_LEVEL_DEFAULT,
+                         RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE, nullptr);
+
+    IWbemLocator* pLoc = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IWbemLocator, reinterpret_cast<void**>(&pLoc))) || !pLoc) {
+        if (needUninit) CoUninitialize();
+        return;
+    }
+
+    IWbemServices* pSvc = nullptr;
+    BSTR ns = SysAllocString(L"ROOT\\subscription");
+    HRESULT hr = pLoc->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &pSvc);
+    SysFreeString(ns);
+
+    if (SUCCEEDED(hr) && pSvc) {
+        CoSetProxyBlanket(pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                          RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+
+        BSTR wql = SysAllocString(L"WQL");
+        for (const wchar_t* cls : {L"SELECT * FROM CommandLineEventConsumer", L"SELECT * FROM ActiveScriptEventConsumer"}) {
+            IEnumWbemClassObject* pEnum = nullptr;
+            BSTR query = SysAllocString(cls);
+            if (SUCCEEDED(pSvc->ExecQuery(wql, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &pEnum)) && pEnum) {
+                IWbemClassObject* pObj = nullptr;
+                ULONG uRet = 0;
+                while (pEnum->Next(3000, 1, &pObj, &uRet) == S_OK && uRet == 1) {
+                    std::wstring name = GetWmiPropStr(pObj, L"Name");
+                    std::wstring relPath = GetWmiPropStr(pObj, L"__RELPATH");
+                    std::wstring cmd = GetWmiPropStr(pObj, L"CommandLineTemplate");
+                    if (cmd.empty()) cmd = GetWmiPropStr(pObj, L"ExecutablePath");
+                    if (cmd.empty()) cmd = GetWmiPropStr(pObj, L"ScriptText");
+
+                    if (ToLowerW(name) != L"bvtconsumer" && !cmd.empty()) {
+                        Finding f;
+                        f.category = Category::WMI_SUBSCRIPTION;
+                        f.severity = Severity::CRITICAL;
+                        f.family = "RAT.WMI_PermanentEventSubscription";
+                        f.target = "WMI ROOT\\subscription\\" + WideToUtf8(relPath);
+                        f.reason = "Постоянная WMI-подписка автозапуска RAT: " + WideToUtf8(cmd).substr(0, 160);
+                        f.wmi_object_path = relPath;
+                        std::wstring exe = ExtractExecutableFromCommandW(cmd);
+                        if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) {
+                            f.file_path = exe;
+                        }
+                        out.push_back(std::move(f));
+                    }
+                    pObj->Release();
+                }
+                pEnum->Release();
+            }
+            SysFreeString(query);
+        }
+        SysFreeString(wql);
+        pSvc->Release();
+    }
+
+    pLoc->Release();
+    if (needUninit) CoUninitialize();
+}
+
+void PersistenceScanner::ScanDefenderTampering(std::vector<Finding>& out) const {
+    struct ExclKey { const wchar_t* subkey; const wchar_t* kind; };
+    static const ExclKey keys[] = {
+        {L"SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths", L"Path"},
+        {L"SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Processes", L"Process"},
+        {L"SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Extensions", L"Extension"},
+        {L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Paths", L"Path"},
+        {L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Processes", L"Process"},
+        {L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Exclusions\\Extensions", L"Extension"}
+    };
+
+    static const std::set<std::wstring> badExts = {
+        L".exe", L"exe", L".dll", L"dll", L".vbs", L"vbs", L".scr", L"scr", L".hta", L"hta"
+    };
+
+    for (const auto& ek : keys) {
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, ek.subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) continue;
+
+        DWORD idx = 0;
+        while (true) {
+            wchar_t valName[1024]{};
+            DWORD valNameLen = 1023;
+            if (RegEnumValueW(hKey, idx++, valName, &valNameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                break;
+            }
+            std::wstring vStr(valName, valNameLen);
+            std::wstring expanded = ExpandEnvW(vStr);
+            std::wstring vLow = ToLowerW(expanded);
+            std::wstring kind(ek.kind);
+
+            bool maliciousExcl = false;
+            std::string reason;
+            std::string fam = "RAT.DefenderExclusionBypass";
+
+            if (kind == L"Extension" && badExts.count(vLow) > 0) {
+                maliciousExcl = true;
+                reason = "Глобальное исключение Windows Defender на исполняемое расширение (" + WideToUtf8(vStr) + ")";
+            } else if ((kind == L"Path" || kind == L"Process") && std::filesystem::is_regular_file(expanded)) {
+                auto yHits = yara_.ScanFile(expanded);
+                auto stHit = StructuralRatDetector::AnalyzeFile(expanded);
+                if (!yHits.empty() || stHit.matched) {
+                    maliciousExcl = true;
+                    fam = !yHits.empty() ? yHits[0].threat_name : stHit.family;
+                    reason = "Файл RAT добавлен в исключения антивируса (" + (!yHits.empty() ? yHits[0].rule_name : stHit.family) + ")";
+                }
+            }
+
+            if (maliciousExcl) {
+                Finding f;
+                f.category = Category::DEFENDER_TAMPER;
+                f.severity = Severity::CRITICAL;
+                f.family = fam;
+                f.target = "HKLM\\" + WideToUtf8(ek.subkey) + " -> " + WideToUtf8(vStr);
+                f.reason = reason;
+                f.reg_hive = L"HKLM";
+                f.reg_subkey = ek.subkey;
+                f.reg_value = vStr;
+                f.defender_excl_kind = kind;
+                f.defender_excl_val = vStr;
+                if (std::filesystem::is_regular_file(expanded) && !IsLegitWindowsSystemPath(expanded)) {
+                    f.file_path = expanded;
+                }
+                out.push_back(std::move(f));
+            }
+        }
+        RegCloseKey(hKey);
+    }
+}
+
+void PersistenceScanner::ScanWindowsServices(std::vector<Finding>& out) const {
+    SC_HANDLE hSCM = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!hSCM) return;
+
+    DWORD bytesNeeded = 0, servicesReturned = 0, resumeHandle = 0;
+    EnumServicesStatusExW(hSCM, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+                          nullptr, 0, &bytesNeeded, &servicesReturned, &resumeHandle, nullptr);
+    if (bytesNeeded == 0) {
+        CloseServiceHandle(hSCM);
+        return;
+    }
+
+    std::vector<uint8_t> buf(bytesNeeded);
+    resumeHandle = 0;
+    if (!EnumServicesStatusExW(hSCM, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL,
+                               buf.data(), (DWORD)buf.size(), &bytesNeeded, &servicesReturned, &resumeHandle, nullptr)) {
+        CloseServiceHandle(hSCM);
+        return;
+    }
+
+    auto* services = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buf.data());
+    for (DWORD i = 0; i < servicesReturned; ++i) {
+        SC_HANDLE hSvc = OpenServiceW(hSCM, services[i].lpServiceName, SERVICE_QUERY_CONFIG);
+        if (!hSvc) continue;
+
+        DWORD cfgBytes = 0;
+        QueryServiceConfigW(hSvc, nullptr, 0, &cfgBytes);
+        if (cfgBytes > 0 && cfgBytes < 65536) {
+            std::vector<uint8_t> cfgBuf(cfgBytes);
+            auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
+            if (QueryServiceConfigW(hSvc, cfg, cfgBytes, &cfgBytes) && cfg->lpBinaryPathName) {
+                std::wstring binCmd = cfg->lpBinaryPathName;
+                std::wstring exe = ExtractExecutableFromCommandW(binCmd);
+
+                if (!exe.empty() && IsUserWritableSuspiciousPath(exe) && std::filesystem::exists(exe)) {
+                    std::wstring exeLow = ToLowerW(exe);
+                    bool inTempOrExplorer = (exeLow.find(L"\\appdata\\local\\temp\\") != std::wstring::npos ||
+                                             exeLow.find(L"c:\\windows\\temp\\") != std::wstring::npos ||
+                                             exeLow.find(L"\\appdata\\local\\microsoft\\windows\\explorer\\") != std::wstring::npos);
+                    auto yHits = yara_.ScanFile(exe);
+                    auto stHit = StructuralRatDetector::AnalyzeFile(exe);
+                    PEAnalysis pe = AnalyzePEFile(exe);
+                    bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
+
+                    if (!yHits.empty() || stHit.matched || (isUnsigned && (inTempOrExplorer || pe.has_koivm_section || pe.has_critical_proc_import))) {
+                        Finding f;
+                        f.category = Category::SERVICE_PERSIST;
+                        f.severity = Severity::CRITICAL;
+                        f.family = !yHits.empty() ? yHits[0].threat_name : (stHit.matched ? stHit.family : "RAT.MaliciousWindowsService");
+                        f.target = "Service: " + WideToUtf8(services[i].lpServiceName) + " -> " + WideToUtf8(exe);
+                        f.reason = !yHits.empty()
+                            ? ("Служба запускает RAT (" + yHits[0].rule_name + ")")
+                            : (stHit.matched ? stHit.detail : "Служба Windows запускает вредоносный модуль из временной папки");
+                        f.service_name = services[i].lpServiceName;
+                        f.pid = services[i].ServiceStatusProcess.dwProcessId;
+                        f.file_path = exe;
+                        out.push_back(std::move(f));
+                    }
+                }
+            }
+        }
+        CloseServiceHandle(hSvc);
+    }
+
+    CloseServiceHandle(hSCM);
+}
+
+void PersistenceScanner::ScanScheduledTasksXml(std::vector<Finding>& out) const {
+    std::filesystem::path tasksRoot = L"C:\\Windows\\System32\\Tasks";
+    if (!std::filesystem::exists(tasksRoot)) return;
+
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             tasksRoot, std::filesystem::directory_options::skip_permission_denied, ec);
+         it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+
+        std::wstring relPath = it->path().wstring().substr(tasksRoot.wstring().size());
+        std::wstring relLow = ToLowerW(relPath);
+        if (relLow.rfind(L"\\microsoft\\windows\\", 0) == 0) continue;
+
+        std::wstring xml = ReadTextFileAutoEncoding(it->path());
+        if (xml.empty()) continue;
+
+        std::wstring cmd = ExpandEnvW(ExtractXmlTagW(xml, L"Command"));
+        if (cmd.empty()) continue;
+        std::wstring args = ExpandEnvW(ExtractXmlTagW(xml, L"Arguments"));
+        std::wstring interval = ExtractXmlTagW(xml, L"Interval");
+
+        std::wstring fullCmd = cmd + (args.empty() ? L"" : (L" " + args));
+        std::wstring exe = ExtractExecutableFromCommandW(cmd);
+        std::wstring exeLow = ToLowerW(exe);
+        std::string fullUtf8 = WideToUtf8(fullCmd);
+
+        bool inTempDir = (exeLow.find(L"\\appdata\\local\\temp\\") != std::wstring::npos ||
+                          exeLow.find(L"c:\\windows\\temp\\") != std::wstring::npos ||
+                          exeLow.find(L"c:\\temp\\") != std::wstring::npos);
+        bool inRoamingOrPublic = (exeLow.find(L"\\appdata\\roaming\\") != std::wstring::npos ||
+                                  exeLow.find(L"\\users\\public\\") != std::wstring::npos);
+        bool inWebRatExplorer = (exeLow.find(L"\\appdata\\local\\microsoft\\windows\\explorer\\") != std::wstring::npos);
+
+        bool isFakeUpdaterName = (relLow.find(L"googleupdate") != std::wstring::npos ||
+                                  relLow.find(L"braveupdate") != std::wstring::npos ||
+                                  relLow.find(L"edgeupdate") != std::wstring::npos);
+
+        if (isFakeUpdaterName && (inTempDir || inRoamingOrPublic || inWebRatExplorer)) {
+            Finding f;
+            f.category = Category::SCHEDULED_TASK;
+            f.severity = Severity::CRITICAL;
+            f.family = "RAT.Rosen.FakeUpdaterTask";
+            f.target = "Task: " + WideToUtf8(relPath);
+            f.reason = "Задача маскируется под обновление браузера и запускает файл из временной папки: " + fullUtf8;
+            f.task_name = relPath;
+            if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) f.file_path = exe;
+            out.push_back(std::move(f));
+            continue;
+        }
+
+        if (!exe.empty() && IsUserWritableSuspiciousPath(exe) && std::filesystem::exists(exe)) {
+            auto yHits = yara_.ScanFile(exe);
+            auto stHit = StructuralRatDetector::AnalyzeFile(exe);
+            PEAnalysis pe = AnalyzePEFile(exe);
+            bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
+            bool isXWormMinuteTemp = (isUnsigned && inTempDir && (interval == L"PT1M" || interval == L"PT2M"));
+
+            if (!yHits.empty() || stHit.matched || (isUnsigned && (inWebRatExplorer || isXWormMinuteTemp || pe.has_koivm_section || pe.has_critical_proc_import))) {
+                Finding f;
+                f.category = Category::SCHEDULED_TASK;
+                f.severity = Severity::CRITICAL;
+                f.family = !yHits.empty() ? yHits[0].threat_name
+                                          : (stHit.matched ? stHit.family : (inWebRatExplorer ? "Windows.RAT.WebRAT_v2" : "RAT.ScheduledTaskImplant"));
+                f.target = "Task: " + WideToUtf8(relPath) + " -> " + WideToUtf8(exe);
+                f.reason = !yHits.empty()
+                    ? ("Задача планировщика запускает RAT (" + yHits[0].rule_name + ")")
+                    : (stHit.matched ? stHit.detail : ("Задача планировщика перезапускает вредоносный файл: " + fullUtf8));
+                f.task_name = relPath;
+                f.file_path = exe;
+                out.push_back(std::move(f));
+                continue;
+            }
+        }
+
+        static const std::regex taskLolbin(
+            R"((powershell(\.exe)?\s+.*(-enc|-w\s+hidden|-windowstyle\s+hidden).*(downloadstring|frombase64string|iex\s*\()|(mshta|regsvr32)(\.exe)?\s+.*(http://|https://)))",
+            std::regex::icase
+        );
+        if (std::regex_search(fullUtf8, taskLolbin)) {
+            Finding f;
+            f.category = Category::SCHEDULED_TASK;
+            f.severity = Severity::HIGH;
+            f.family = "RAT.TaskLOLBinStager";
+            f.target = "Task: " + WideToUtf8(relPath);
+            f.reason = "Скрытый сетевой загрузчик в задаче планировщика: " + fullUtf8.substr(0, 160);
+            f.task_name = relPath;
+            out.push_back(std::move(f));
+        }
+    }
+}
+
+void PersistenceScanner::ScanStartupFolders(std::vector<Finding>& out) const {
+    std::vector<std::filesystem::path> dirs = {
+        ExpandEnvW(L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
+        ExpandEnvW(L"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup")
+    };
+
+    static const std::regex lnkMaliciousRx(
+        R"((\\appdata\\local\\temp\\|\\appdata\\local\\microsoft\\windows\\explorer\\|powershell.*(-enc|downloadstring|iex)|mshta.*http))",
+        std::regex::icase
+    );
+
+    for (const auto& dir : dirs) {
+        if (!std::filesystem::exists(dir)) continue;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (!entry.is_regular_file()) continue;
+            std::wstring nameLow = ToLowerW(entry.path().filename().wstring());
+            if (nameLow == L"desktop.ini") continue;
+
+            std::wstring ext = ToLowerW(entry.path().extension().wstring());
+
+            if (ext == L".lnk") {
+                std::string lnkUtf8 = WideToUtf8(ParseLnkTargetStatic(entry.path()));
+                if (std::regex_search(lnkUtf8, lnkMaliciousRx)) {
+                    Finding f;
+                    f.category = Category::STARTUP_FILE;
+                    f.severity = Severity::HIGH;
+                    f.family = "RAT.StartupLnkPersistence";
+                    f.target = WideToUtf8(entry.path().wstring());
+                    f.reason = "Ярлык автозагрузки ведёт на временный файл или сетевой загрузчик: " + lnkUtf8.substr(0, 140);
+                    f.file_path = entry.path().wstring();
+                    out.push_back(std::move(f));
+                }
+                continue;
+            }
+
+            if (auto stHit = StructuralRatDetector::AnalyzeFile(entry.path()); stHit.matched) {
+                Finding f;
+                f.category = Category::STARTUP_FILE;
+                f.severity = Severity::CRITICAL;
+                f.family = stHit.family;
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = stHit.detail;
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+                continue;
+            }
+
+            auto yaraHits = yara_.ScanFile(entry.path());
+            if (!yaraHits.empty()) {
+                Finding f;
+                f.category = Category::STARTUP_FILE;
+                f.severity = Severity::CRITICAL;
+                f.family = yaraHits[0].threat_name;
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = "Клиент RAT в папке автозагрузки (" + yaraHits[0].rule_name + ")";
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+                continue;
+            }
+
+            if (ext == L".exe" || ext == L".dll" || ext == L".scr") {
+                PEAnalysis pe = AnalyzePEFile(entry.path());
+                bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
+                if (isUnsigned && (pe.has_koivm_section || pe.has_critical_proc_import)) {
+                    Finding f;
+                    f.category = Category::STARTUP_FILE;
+                    f.severity = Severity::CRITICAL;
+                    f.family = "RAT.Startup.ProtectedImplant";
+                    f.target = WideToUtf8(entry.path().wstring());
+                    f.reason = "Защищённый криптопротектором модуль RAT в папке автозагрузки";
+                    f.file_path = entry.path().wstring();
+                    out.push_back(std::move(f));
+                }
+            }
+        }
+    }
+}
+
+void PersistenceScanner::ScanRemovableUsbWorms(std::vector<Finding>& out) const {
+    wchar_t drives[512]{};
+    DWORD len = GetLogicalDriveStringsW(511, drives);
+    for (DWORD i = 0; i < len;) {
+        std::wstring root(&drives[i]);
+        i += (DWORD)root.size() + 1;
+        if (GetDriveTypeW(root.c_str()) != DRIVE_REMOVABLE) continue;
+
+        std::error_code ec;
+        std::filesystem::path usbExe = std::filesystem::path(root) / L"USB.exe";
+        bool hasUsbExe = std::filesystem::exists(usbExe, ec);
+
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (entry.is_regular_file(ec) && ToLowerW(entry.path().extension().wstring()) == L".lnk") {
+                std::wstring lnkText = ToLowerW(ParseLnkTargetStatic(entry.path()));
+                if (lnkText.find(L"cmd.exe") != std::wstring::npos &&
+                    (lnkText.find(L"usb.exe") != std::wstring::npos || lnkText.find(L"start explorer") != std::wstring::npos)) {
+                    Finding f;
+                    f.category = Category::USB_WORM_LNK;
+                    f.severity = Severity::CRITICAL;
+                    f.family = "RAT.XWorm.USB_LNK_Spreader";
+                    f.target = WideToUtf8(entry.path().wstring());
+                    f.reason = "Модуль USB-червя RAT (подмена папок ярлыками): " + WideToUtf8(root);
+                    f.file_path = entry.path().wstring();
+                    if (hasUsbExe) f.secondary_file_path = usbExe.wstring();
+                    f.unhide_dir_path = root;
+                    out.push_back(std::move(f));
+                }
+            }
+        }
+    }
+}
+
+void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) const {
+    std::vector<std::filesystem::path> dropDirs = {
+        ExpandEnvW(L"%TEMP%"),
+        ExpandEnvW(L"%APPDATA%"),
+        ExpandEnvW(L"%PUBLIC%")
+    };
+    static const std::set<std::wstring> scanExts = {
+        L".exe", L".dll", L".scr", L".com", L".bin", L".dat"
+    };
+
+    for (const auto& base : dropDirs) {
+        if (!std::filesystem::exists(base)) continue;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::wstring ext = ToLowerW(entry.path().extension().wstring());
+            if (scanExts.count(ext) == 0) continue;
+
+            if (auto stHit = StructuralRatDetector::AnalyzeFile(entry.path()); stHit.matched) {
+                Finding f;
+                f.category = Category::STRUCTURAL_INVARIANT;
+                f.severity = Severity::CRITICAL;
+                f.family = stHit.family;
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = stHit.detail;
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+                continue;
+            }
+
+            auto hits = yara_.ScanFile(entry.path(), 32);
+            if (!hits.empty()) {
+                Finding f;
+                f.category = Category::YARA_MATCH;
+                f.severity = hits[0].severity;
+                f.family = hits[0].threat_name;
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = "Обнаружен модуль RAT на диске (" + hits[0].rule_name + ")";
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+            }
+        }
+    }
+}
+
+void PersistenceScanner::ScanHostsFile(std::vector<Finding>& out) const {
+    std::filesystem::path hosts = L"C:\\Windows\\System32\\drivers\\etc\\hosts";
+    std::ifstream in(hosts);
+    if (!in) return;
+
+    static const std::vector<std::string> avDomains = {
+        "virustotal.com", "kaspersky.", "drweb.", "malwarebytes.com", "eset.com",
+        "bitdefender.com", "avast.com", "defender.microsoft.com", "windowsupdate.microsoft.com",
+        "any.run", "hybrid-analysis.com"
+    };
+
+    std::vector<std::string> badLines;
+    std::string line;
+    while (std::getline(in, line)) {
+        std::string s = line;
+        while (!s.empty() && std::isspace((unsigned char)s.front())) s.erase(s.begin());
+        if (s.empty() || s[0] == '#') continue;
+        std::string low = ToLowerA(s);
+        for (const auto& d : avDomains) {
+            if (low.find(d) != std::string::npos) {
+                badLines.push_back(s);
+                break;
+            }
+        }
+    }
+
+    if (!badLines.empty()) {
+        Finding f;
+        f.category = Category::HOSTS_HIJACK;
+        f.severity = Severity::HIGH;
+        f.family = "RAT.HostsAVDomainBlocker";
+        f.target = WideToUtf8(hosts.wstring());
+        f.reason = "Блокировка сайтов антивирусов в файле hosts (" + std::to_string(badLines.size()) + " строк)";
+        f.file_path = hosts.wstring();
+        f.bad_hosts_lines = std::move(badLines);
+        out.push_back(std::move(f));
+    }
+}
+
+}
