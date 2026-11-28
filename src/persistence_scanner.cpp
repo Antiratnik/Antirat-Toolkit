@@ -127,7 +127,7 @@ void PersistenceScanner::ScanRegistryAutoruns(std::vector<Finding>& out) const {
                 f.reg_subkey = rt.subkey;
                 f.reg_value = valName;
                 std::wstring exe = ExtractExecutableFromCommandW(valData);
-                if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) {
+                if (!exe.empty() && std::filesystem::exists(exe) && !IsVerifiedSystemBinary(exe)) {
                     f.file_path = exe;
                 }
                 out.push_back(std::move(f));
@@ -135,7 +135,7 @@ void PersistenceScanner::ScanRegistryAutoruns(std::vector<Finding>& out) const {
             }
 
             std::wstring exePath = ExtractExecutableFromCommandW(valData);
-            if (!exePath.empty() && !IsLegitWindowsSystemPath(exePath) && std::filesystem::exists(exePath)) {
+            if (!exePath.empty() && std::filesystem::exists(exePath) && !IsVerifiedSystemBinary(exePath)) {
                 PEAnalysis pe = AnalyzePEFile(exePath);
                 bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
                 if (!isUnsigned) continue;
@@ -233,10 +233,64 @@ void PersistenceScanner::ScanWinlogonAndIFEO(std::vector<Finding>& out) const {
                 f.reg_subkey = wlSubkey;
                 f.reg_value = L"Userinit";
                 f.reg_restore_default = L"C:\\Windows\\system32\\userinit.exe,";
+                std::wstring rawU(ubuf);
+                size_t commaPos = rawU.find(L',');
+                if (commaPos != std::wstring::npos && commaPos + 1 < rawU.size()) {
+                    std::wstring extraExe = ExtractExecutableFromCommandW(rawU.substr(commaPos + 1));
+                    if (!extraExe.empty() && std::filesystem::exists(extraExe) && !IsVerifiedSystemBinary(extraExe)) {
+                        f.file_path = extraExe;
+                    }
+                }
                 out.push_back(std::move(f));
             }
         }
         RegCloseKey(hWl);
+    }
+
+    const wchar_t* winNtSub = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Windows";
+    for (REGSAM wowFlag : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+        HKEY hWinNt = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, winNtSub, 0, KEY_READ | wowFlag, &hWinNt) == ERROR_SUCCESS) {
+            wchar_t appInitBuf[2048]{};
+            DWORD aiSz = sizeof(appInitBuf) - sizeof(wchar_t), aiType = 0;
+            DWORD loadAi = 0, loadSz = sizeof(loadAi), loadType = 0;
+            RegQueryValueExW(hWinNt, L"LoadAppInit_DLLs", nullptr, &loadType, reinterpret_cast<LPBYTE>(&loadAi), &loadSz);
+            if (RegQueryValueExW(hWinNt, L"AppInit_DLLs", nullptr, &aiType, reinterpret_cast<LPBYTE>(appInitBuf), &aiSz) == ERROR_SUCCESS &&
+                (aiType == REG_SZ || aiType == REG_EXPAND_SZ)) {
+                std::wstring rawAi = ExpandEnvW(appInitBuf);
+                size_t firstNonWs = rawAi.find_first_not_of(L" \t\r\n,;");
+                if (firstNonWs != std::wstring::npos) {
+                    std::wstring cand = ExtractExecutableFromCommandW(rawAi.substr(firstNonWs));
+                    if (!cand.empty() && cand.find(L'\\') == std::wstring::npos) {
+                        std::filesystem::path pSys = std::filesystem::path(L"C:\\Windows\\System32") / cand;
+                        std::filesystem::path pWin = std::filesystem::path(L"C:\\Windows") / cand;
+                        cand = std::filesystem::exists(pWin) ? pWin.wstring() : pSys.wstring();
+                    }
+                    bool existsOnDisk = !cand.empty() && std::filesystem::exists(cand);
+                    TrustStatus tr = existsOnDisk ? VerifyFileTrust(cand) : TrustStatus::UNSIGNED;
+                    bool isUnsigned = (tr == TrustStatus::UNSIGNED || tr == TrustStatus::INVALID_SIGNATURE);
+                    StructuralHit stHit = existsOnDisk ? StructuralRatDetector::AnalyzeFile(cand) : StructuralHit{};
+                    auto yHits = existsOnDisk ? yara_.ScanFile(cand, 16) : decltype(yara_.ScanFile(cand, 16)){};
+
+                    if (stHit.matched || !yHits.empty() || (loadAi != 0 && isUnsigned)) {
+                        Finding f;
+                        f.category = Category::REGISTRY_PERSIST;
+                        f.severity = Severity::CRITICAL;
+                        f.family = stHit.matched ? stHit.family : (!yHits.empty() ? yHits[0].threat_name : "Windows.Rootkit.AppInit_DLL");
+                        f.target = std::string(wowFlag == KEY_WOW64_32KEY ? "HKLM\\WOW6432\\" : "HKLM\\") + WideToUtf8(winNtSub) + "\\AppInit_DLLs";
+                        f.reason = "Перехват пользовательских процессов через AppInit_DLLs (" + WideToUtf8(rawAi) + ")";
+                        f.reg_hive = L"HKLM";
+                        f.reg_subkey = winNtSub;
+                        f.reg_value = L"AppInit_DLLs";
+                        if (existsOnDisk && (!IsLegitWindowsSystemPath(cand) || isUnsigned)) {
+                            f.file_path = cand;
+                        }
+                        out.push_back(std::move(f));
+                    }
+                }
+            }
+            RegCloseKey(hWinNt);
+        }
     }
 
     static const wchar_t* guardedTools[] = {
@@ -293,7 +347,7 @@ void PersistenceScanner::ScanComAndUacBypassHijacks(std::vector<Finding>& out) c
                 f.reg_subkey = uk.tree_root;
                 f.reg_delete_entire_key = true;
                 std::wstring exe = ExtractExecutableFromCommandW(cmdBuf);
-                if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) {
+                if (!exe.empty() && std::filesystem::exists(exe) && !IsVerifiedSystemBinary(exe)) {
                     f.file_path = exe;
                 }
                 out.push_back(std::move(f));
@@ -478,6 +532,102 @@ void PersistenceScanner::ScanWebRatAndLiberiumFootprints(std::vector<Finding>& o
         }
     }
 
+    const wchar_t* gogoSubkey = L"Software\\gogoduck";
+    for (auto [hive, hName] : {std::pair{HKEY_CURRENT_USER, L"HKCU"}, std::pair{HKEY_LOCAL_MACHINE, L"HKLM"}}) {
+        HKEY hGogo = nullptr;
+        if (RegOpenKeyExW(hive, gogoSubkey, 0, KEY_READ | KEY_WOW64_64KEY, &hGogo) == ERROR_SUCCESS) {
+            RegCloseKey(hGogo);
+            Finding f;
+            f.category = Category::REGISTRY_PERSIST;
+            f.severity = Severity::CRITICAL;
+            f.family = "Windows.RAT.Liberium";
+            f.target = WideToUtf8(hName) + "\\" + WideToUtf8(gogoSubkey);
+            f.reason = "Ветка конфигурации и хранения состояния импланта Liberium RAT (Software\\gogoduck)";
+            f.reg_hive = hName;
+            f.reg_subkey = gogoSubkey;
+            f.reg_delete_entire_key = true;
+            out.push_back(std::move(f));
+        }
+    }
+
+    std::filesystem::path winRoot = L"C:\\Windows";
+    if (std::filesystem::exists(winRoot, ec)) {
+        for (const auto& entry : std::filesystem::directory_iterator(winRoot, ec)) {
+            if (entry.is_regular_file(ec)) {
+                std::wstring ext = ToLowerW(entry.path().extension().wstring());
+                if (ext != L".dll" && ext != L".exe" && ext != L".scr") continue;
+                if (IsLegitWindowsSystemPath(entry.path().wstring())) continue;
+                TrustStatus tr = VerifyFileTrust(entry.path().wstring());
+                if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) continue;
+                auto stHit = StructuralRatDetector::AnalyzeFile(entry.path());
+                auto yHits = yara_.ScanFile(entry.path(), 16);
+                std::wstring fnLow = ToLowerW(entry.path().filename().wstring());
+                if (stHit.matched || !yHits.empty() || fnLow.rfind(L"xdwd", 0) == 0 || fnLow.rfind(L"$77", 0) == 0) {
+                    Finding f;
+                    f.category = Category::STARTUP_FILE;
+                    f.severity = Severity::CRITICAL;
+                    f.family = stHit.matched ? stHit.family : (!yHits.empty() ? yHits[0].threat_name : "Windows.Rootkit.Liberium_r77");
+                    f.target = WideToUtf8(entry.path().wstring());
+                    f.reason = stHit.matched ? stHit.detail : "Вредоносный модуль RAT / руткита в корневом каталоге C:\\Windows";
+                    f.file_path = entry.path().wstring();
+                    out.push_back(std::move(f));
+                }
+            } else if (entry.is_directory(ec)) {
+                std::wstring dLow = ToLowerW(entry.path().filename().wstring());
+                bool isSpoofSysDir = (dLow != L"system32" && dLow != L"syswow64" &&
+                                      (dLow.rfind(L"xdwd", 0) == 0 || dLow.rfind(L"$77", 0) == 0 ||
+                                       dLow.find(L"system32") != std::wstring::npos ||
+                                       dLow.find(L"syswow64") != std::wstring::npos));
+                if (!isSpoofSysDir) continue;
+                for (const auto& sub : std::filesystem::directory_iterator(entry.path(), ec)) {
+                    if (!sub.is_regular_file(ec)) continue;
+                    std::wstring ext = ToLowerW(sub.path().extension().wstring());
+                    if (ext != L".exe" && ext != L".dll" && ext != L".scr") continue;
+                    TrustStatus tr = VerifyFileTrust(sub.path().wstring());
+                    if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) continue;
+                    auto stHit = StructuralRatDetector::AnalyzeFile(sub.path());
+                    auto yHits = yara_.ScanFile(sub.path(), 24);
+                    Finding f;
+                    f.category = Category::STARTUP_FILE;
+                    f.severity = Severity::CRITICAL;
+                    f.family = stHit.matched ? stHit.family : (!yHits.empty() ? yHits[0].threat_name : "Windows.RAT.Liberium");
+                    f.target = WideToUtf8(sub.path().wstring());
+                    f.reason = stHit.matched ? stHit.detail : "Маскировка импланта RAT под системный каталог Windows (" + WideToUtf8(entry.path().filename().wstring()) + ")";
+                    f.file_path = sub.path().wstring();
+                    out.push_back(std::move(f));
+                }
+            }
+        }
+    }
+
+    for (const wchar_t* sysSub : {L"C:\\Windows\\System32", L"C:\\Windows\\SysWOW64"}) {
+        std::filesystem::path sysDir(sysSub);
+        if (!std::filesystem::exists(sysDir, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(sysDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::wstring ext = ToLowerW(entry.path().extension().wstring());
+            if (ext != L".exe" && ext != L".scr") continue;
+            auto fsz = entry.file_size(ec);
+            if (ec || fsz < 64 || fsz > 24ULL * 1024 * 1024) continue;
+            std::wstring fullW = entry.path().wstring();
+            if (IsOwnedByTrustedInstaller(fullW)) continue;
+            if (IsVerifiedSystemBinary(fullW)) continue;
+
+            auto stHit = StructuralRatDetector::AnalyzeFile(entry.path());
+            auto yHits = yara_.ScanFile(entry.path(), 24);
+            if (stHit.matched || !yHits.empty()) {
+                Finding f;
+                f.category = stHit.matched ? Category::STRUCTURAL_INVARIANT : Category::YARA_MATCH;
+                f.severity = Severity::CRITICAL;
+                f.family = stHit.matched ? stHit.family : yHits[0].threat_name;
+                f.target = WideToUtf8(fullW);
+                f.reason = stHit.matched ? stHit.detail : ("Вредоносный имплант RAT внутри системного каталога (" + yHits[0].rule_name + ")");
+                f.file_path = fullW;
+                out.push_back(std::move(f));
+            }
+        }
+    }
+
     std::filesystem::path etcDir = L"C:\\Windows\\System32\\drivers\\etc";
     if (std::filesystem::exists(etcDir, ec)) {
         for (auto it = std::filesystem::recursive_directory_iterator(
@@ -544,7 +694,7 @@ void PersistenceScanner::ScanWmiRatSubscriptions(std::vector<Finding>& out) cons
                         f.reason = "Постоянная WMI-подписка автозапуска RAT: " + WideToUtf8(cmd).substr(0, 160);
                         f.wmi_object_path = relPath;
                         std::wstring exe = ExtractExecutableFromCommandW(cmd);
-                        if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) {
+                        if (!exe.empty() && std::filesystem::exists(exe) && !IsVerifiedSystemBinary(exe)) {
                             f.file_path = exe;
                         }
                         out.push_back(std::move(f));
@@ -623,7 +773,7 @@ void PersistenceScanner::ScanDefenderTampering(std::vector<Finding>& out) const 
                 f.reg_value = vStr;
                 f.defender_excl_kind = kind;
                 f.defender_excl_val = vStr;
-                if (std::filesystem::is_regular_file(expanded) && !IsLegitWindowsSystemPath(expanded)) {
+                if (std::filesystem::is_regular_file(expanded) && !IsVerifiedSystemBinary(expanded)) {
                     f.file_path = expanded;
                 }
                 out.push_back(std::move(f));
@@ -667,7 +817,7 @@ void PersistenceScanner::ScanWindowsServices(std::vector<Finding>& out) const {
                 std::wstring binCmd = cfg->lpBinaryPathName;
                 std::wstring exe = ExtractExecutableFromCommandW(binCmd);
 
-                if (!exe.empty() && IsUserWritableSuspiciousPath(exe) && std::filesystem::exists(exe)) {
+                if (!exe.empty() && std::filesystem::exists(exe) && !IsVerifiedSystemBinary(exe)) {
                     std::wstring exeLow = ToLowerW(exe);
                     bool inTempOrExplorer = (exeLow.find(L"\\appdata\\local\\temp\\") != std::wstring::npos ||
                                              exeLow.find(L"c:\\windows\\temp\\") != std::wstring::npos ||
@@ -712,7 +862,6 @@ void PersistenceScanner::ScanScheduledTasksXml(std::vector<Finding>& out) const 
 
         std::wstring relPath = it->path().wstring().substr(tasksRoot.wstring().size());
         std::wstring relLow = ToLowerW(relPath);
-        if (relLow.rfind(L"\\microsoft\\windows\\", 0) == 0) continue;
 
         std::wstring xml = ReadTextFileAutoEncoding(it->path());
         if (xml.empty()) continue;
@@ -746,15 +895,12 @@ void PersistenceScanner::ScanScheduledTasksXml(std::vector<Finding>& out) const 
             f.target = "Task: " + WideToUtf8(relPath);
             f.reason = "Задача маскируется под обновление браузера и запускает файл из временной папки: " + fullUtf8;
             f.task_name = relPath;
-            if (!exe.empty() && !IsLegitWindowsSystemPath(exe) && std::filesystem::exists(exe)) f.file_path = exe;
+            if (!exe.empty() && std::filesystem::exists(exe) && !IsVerifiedSystemBinary(exe)) f.file_path = exe;
             out.push_back(std::move(f));
             continue;
         }
 
-        bool underUserOrDrop = IsUserWritableSuspiciousPath(exe) ||
-                               exeLow.rfind(L"c:\\users\\", 0) == 0 ||
-                               exeLow.rfind(L"c:\\programdata\\", 0) == 0;
-        if (!exe.empty() && underUserOrDrop && !IsOwnExecutableFile(exe) && std::filesystem::exists(exe)) {
+        if (!exe.empty() && !IsOwnExecutableFile(exe) && std::filesystem::exists(exe) && !IsVerifiedSystemBinary(exe)) {
             PEAnalysis pe = AnalyzePEFile(exe);
             bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
             if (!isUnsigned) continue;
@@ -1004,10 +1150,9 @@ void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) cons
                 if (++subCount > 40) break;
                 if (!subEntry.is_regular_file(ec)) continue;
                 DWORD attrs = GetFileAttributesW(subEntry.path().c_str());
-                if (attrs != INVALID_FILE_ATTRIBUTES &&
-                    ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 || dLow == L"discord")) {
-                    inspectCandidate(subEntry.path(), false);
-                }
+                bool isHiddenOrDiscord = (attrs != INVALID_FILE_ATTRIBUTES &&
+                                          ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 || dLow == L"discord"));
+                inspectCandidate(subEntry.path(), !isHiddenOrDiscord);
             }
         }
     }

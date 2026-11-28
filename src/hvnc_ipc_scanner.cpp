@@ -154,7 +154,7 @@ void HvncAndIpcScanner::ScanNamedPipesForRatIpc(std::vector<Finding>& out) const
                 f.reason = "Активный именованный канал межпроцессного обмена RAT" +
                            (ownerPath.empty() ? "" : ": " + WideToUtf8(ownerPath));
                 f.pid = (uint32_t)ownerPid;
-                if (!ownerPath.empty() && !IsLegitWindowsSystemPath(ownerPath)) {
+                if (!ownerPath.empty() && !IsVerifiedSystemBinary(ownerPath)) {
                     f.file_path = ownerPath;
                 }
                 out.push_back(std::move(f));
@@ -270,7 +270,7 @@ void HvncAndIpcScanner::ScanLiveRatMutexes(std::vector<Finding>& out) const {
                                        " [Mutex: " + shortUtf8 + "]";
                             f.reason = "Обнаружен активный мьютекс RAT: " + WideToUtf8(fullMutant);
                             f.pid = pid;
-                            if (!pPath.empty() && !IsLegitWindowsSystemPath(pPath)) f.file_path = pPath;
+                            if (!pPath.empty() && !IsVerifiedSystemBinary(pPath)) f.file_path = pPath;
                             out.push_back(std::move(f));
                         }
                         break;

@@ -98,11 +98,89 @@ size_t GetLocalExportOffset(const wchar_t* dllName, const char* funcName) {
     return offset;
 }
 
+size_t GetDiskExportOffset(const wchar_t* dllPath, const char* funcName) {
+    std::ifstream f(dllPath, std::ios::binary | std::ios::ate);
+    if (!f) return 0;
+    std::streamsize fsz = f.tellg();
+    if (fsz < 0x400 || fsz > 32 * 1024 * 1024) return 0;
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+    if (!f.read(reinterpret_cast<char*>(buf.data()), fsz)) return 0;
+
+    if (buf[0] != 'M' || buf[1] != 'Z') return 0;
+    uint32_t lfanew = 0;
+    std::memcpy(&lfanew, buf.data() + 0x3C, 4);
+    if (lfanew < 0x40 || lfanew + 0x120 > buf.size()) return 0;
+    uint32_t peSig = 0;
+    std::memcpy(&peSig, buf.data() + lfanew, 4);
+    if (peSig != IMAGE_NT_SIGNATURE) return 0;
+
+    IMAGE_FILE_HEADER fh{};
+    std::memcpy(&fh, buf.data() + lfanew + 4, sizeof(fh));
+    uint16_t optMagic = 0;
+    std::memcpy(&optMagic, buf.data() + lfanew + 24, 2);
+
+    uint32_t expRva = 0;
+    uint32_t expSz = 0;
+    size_t ddOff = (optMagic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) ? (lfanew + 24 + 112) : (lfanew + 24 + 96);
+    if (optMagic != IMAGE_NT_OPTIONAL_HDR64_MAGIC && optMagic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return 0;
+    if (ddOff + 8 > buf.size()) return 0;
+    std::memcpy(&expRva, buf.data() + ddOff, 4);
+    std::memcpy(&expSz, buf.data() + ddOff + 4, 4);
+    if (expRva == 0 || expSz < sizeof(IMAGE_EXPORT_DIRECTORY)) return 0;
+
+    size_t secOff = lfanew + 24 + fh.SizeOfOptionalHeader;
+    if (secOff + fh.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) > buf.size()) return 0;
+    const auto* secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(buf.data() + secOff);
+
+    auto rvaToFile = [&](uint32_t rva) -> size_t {
+        for (uint16_t i = 0; i < fh.NumberOfSections; ++i) {
+            uint32_t va = secs[i].VirtualAddress;
+            uint32_t span = std::max(secs[i].SizeOfRawData, secs[i].Misc.VirtualSize);
+            if (rva >= va && rva < va + span) {
+                size_t fo = static_cast<size_t>(secs[i].PointerToRawData) + (rva - va);
+                if (fo < buf.size()) return fo;
+            }
+        }
+        return 0;
+    };
+
+    size_t expFo = rvaToFile(expRva);
+    if (expFo == 0 || expFo + sizeof(IMAGE_EXPORT_DIRECTORY) > buf.size()) return 0;
+    IMAGE_EXPORT_DIRECTORY ied{};
+    std::memcpy(&ied, buf.data() + expFo, sizeof(ied));
+
+    size_t namesFo = rvaToFile(ied.AddressOfNames);
+    size_t ordsFo = rvaToFile(ied.AddressOfNameOrdinals);
+    size_t funcsFo = rvaToFile(ied.AddressOfFunctions);
+    if (!namesFo || !ordsFo || !funcsFo || ied.NumberOfNames > 32768) return 0;
+    if (namesFo + ied.NumberOfNames * 4 > buf.size() || ordsFo + ied.NumberOfNames * 2 > buf.size()) return 0;
+
+    for (uint32_t i = 0; i < ied.NumberOfNames; ++i) {
+        uint32_t nameRva = 0;
+        std::memcpy(&nameRva, buf.data() + namesFo + i * 4, 4);
+        size_t nFo = rvaToFile(nameRva);
+        if (nFo == 0 || nFo + 64 > buf.size()) continue;
+        if (std::strncmp(reinterpret_cast<const char*>(buf.data() + nFo), funcName, 63) == 0) {
+            uint16_t ord = 0;
+            std::memcpy(&ord, buf.data() + ordsFo + i * 2, 2);
+            if (ord >= ied.NumberOfFunctions || funcsFo + (ord + 1) * 4 > buf.size()) return 0;
+            uint32_t fnRva = 0;
+            std::memcpy(&fnRva, buf.data() + funcsFo + ord * 4, 4);
+            if (fnRva >= expRva && fnRva < expRva + expSz) return 0;
+            return fnRva;
+        }
+    }
+    return 0;
+}
+
 bool IsAmsiProloguePatched(const uint8_t* b, size_t n) {
     if (n < 6) return false;
     if (b[0] == 0xB8 && b[1] == 0x57 && b[2] == 0x00 && b[3] == 0x07 && b[4] == 0x80) return true;
+    if (n >= 12 && b[0] == 0xB8 && b[3] == 0x07 && b[4] == 0x80 &&
+        b[5] == 0x66 && b[6] == 0xB8 && b[9] == 0xB0 && b[10] == 0x57 && (b[11] == 0xC3 || b[11] == 0xC2)) return true;
     if (b[0] == 0xC3) return true;
-    if ((b[0] == 0x31 || b[0] == 0x33) && b[1] == 0xC0 && b[2] == 0xC3) return true;
+    if ((b[0] == 0x31 || b[0] == 0x33) && b[1] == 0xC0 && (b[2] == 0xC3 || b[2] == 0xC2)) return true;
     if (b[0] == 0x48 && (b[1] == 0x31 || b[1] == 0x33) && b[2] == 0xC0 && b[3] == 0xC3) return true;
     return false;
 }
@@ -417,7 +495,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
                 f.target = dispTarget;
                 f.reason = "Процесс запущен на скрытом рабочем столе HVNC (" + WideToUtf8(proc.desktop_info) + ")";
                 f.pid = proc.pid;
-                if (!IsLegitWindowsSystemPath(proc.full_path)) f.file_path = proc.full_path;
+                if (!IsVerifiedSystemBinary(proc.full_path)) f.file_path = proc.full_path;
                 out.push_back(std::move(f));
             }
         }
@@ -428,8 +506,6 @@ void MemoryAndProcessScanner::InspectSingleProcess(
     if (!proc.full_path.empty()) {
         if (IsCoreWindowsProcessName(nameLow) || IsSacrificialRunPeHost(nameLow) || inDropDir) {
             peInfo = AnalyzePEFile(proc.full_path);
-        } else if (IsLegitWindowsSystemPath(proc.full_path)) {
-            peInfo.trust = TrustStatus::TRUSTED_MICROSOFT;
         } else {
             peInfo.trust = VerifyFileTrust(proc.full_path);
             if (peInfo.trust == TrustStatus::UNSIGNED || peInfo.trust == TrustStatus::INVALID_SIGNATURE) {
@@ -485,7 +561,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
                 f.target = dispTarget;
                 f.reason = "Вредоносная команда запуска RAT: " + cmdUtf8.substr(0, 140);
                 f.pid = proc.pid;
-                if (!IsLegitWindowsSystemPath(proc.full_path)) f.file_path = proc.full_path;
+                if (!IsVerifiedSystemBinary(proc.full_path)) f.file_path = proc.full_path;
                 out.push_back(std::move(f));
                 break;
             }
@@ -494,7 +570,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
 
     if (!proc.full_path.empty() && peInfo.is_valid_pe && isUnsigned) {
         if (peInfo.has_koivm_section || peInfo.has_critical_proc_import ||
-            (inDropDir && peInfo.has_injector_imports && peInfo.has_rat_spy_imports)) {
+            ((inDropDir || IsLegitWindowsSystemPath(proc.full_path)) && peInfo.has_injector_imports && peInfo.has_rat_spy_imports)) {
             std::string reason = peInfo.has_koivm_section
                 ? "Виртуализированная сборка .NET (секция KoiVM / Beds-Protector)"
                 : (peInfo.has_critical_proc_import
@@ -542,7 +618,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
     HANDLE hProc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, proc.pid);
     if (!hProc) return;
 
-    if (isUnsigned && !isTrustedSigned && !IsLegitWindowsSystemPath(proc.full_path)) {
+    if (isUnsigned && !isTrustedSigned && !IsVerifiedSystemBinary(proc.full_path)) {
         if (QueryProcessIsCriticalBSOD(hProc)) {
             Finding f;
             f.category = Category::CRITICAL_PROC_BSOD;
@@ -556,8 +632,10 @@ void MemoryAndProcessScanner::InspectSingleProcess(
         }
     }
 
-    static const size_t amsiOff = GetLocalExportOffset(L"amsi.dll", "AmsiScanBuffer");
-    static const size_t etwOff  = GetLocalExportOffset(L"ntdll.dll", "EtwEventWrite");
+    static const size_t amsiOff64 = GetLocalExportOffset(L"amsi.dll", "AmsiScanBuffer");
+    static const size_t etwOff64  = GetLocalExportOffset(L"ntdll.dll", "EtwEventWrite");
+    static const size_t amsiOff32 = GetDiskExportOffset(L"C:\\Windows\\SysWOW64\\amsi.dll", "AmsiScanBuffer");
+    static const size_t etwOff32  = GetDiskExportOffset(L"C:\\Windows\\SysWOW64\\ntdll.dll", "EtwEventWrite");
     bool isSacrificial = IsSacrificialRunPeHost(nameLow);
     bool shouldCheckModules = (isUnsigned || isSacrificial);
 
@@ -576,26 +654,38 @@ void MemoryAndProcessScanner::InspectSingleProcess(
 
             if (mLow == L"clr.dll" || mLow == L"coreclr.dll" || mLow == L"mscoreei.dll") {
                 hasClrLoaded = true;
-            } else if (mLow == L"amsi.dll" && amsiOff != 0) {
-                uint8_t prologue[16]{};
-                SIZE_T got = 0;
-                const uint8_t* remoteFn = reinterpret_cast<const uint8_t*>(mods[m]) + amsiOff;
-                if (ReadProcessMemory(hProc, remoteFn, prologue, sizeof(prologue), &got) &&
-                    IsAmsiProloguePatched(prologue, got)) {
-                    amsiPatched = true;
-                }
-            } else if (mLow == L"ntdll.dll" && etwOff != 0) {
-                uint8_t prologue[16]{};
-                SIZE_T got = 0;
-                const uint8_t* remoteFn = reinterpret_cast<const uint8_t*>(mods[m]) + etwOff;
-                if (ReadProcessMemory(hProc, remoteFn, prologue, sizeof(prologue), &got) &&
-                    IsEtwEventWritePatched(prologue, got)) {
-                    etwPatched = true;
+            } else if (mLow == L"amsi.dll" || mLow == L"ntdll.dll") {
+                wchar_t modFull[MAX_PATH * 2]{};
+                GetModuleFileNameExW(hProc, mods[m], modFull, MAX_PATH * 2);
+                bool isWowMod = (ToLowerW(modFull).find(L"\\syswow64\\") != std::wstring::npos);
+                if (mLow == L"amsi.dll") {
+                    size_t off = isWowMod ? amsiOff32 : amsiOff64;
+                    if (off != 0) {
+                        uint8_t prologue[16]{};
+                        SIZE_T got = 0;
+                        const uint8_t* remoteFn = reinterpret_cast<const uint8_t*>(mods[m]) + off;
+                        if (ReadProcessMemory(hProc, remoteFn, prologue, sizeof(prologue), &got) &&
+                            IsAmsiProloguePatched(prologue, got)) {
+                            amsiPatched = true;
+                        }
+                    }
+                } else {
+                    size_t off = isWowMod ? etwOff32 : etwOff64;
+                    if (off != 0) {
+                        uint8_t prologue[16]{};
+                        SIZE_T got = 0;
+                        const uint8_t* remoteFn = reinterpret_cast<const uint8_t*>(mods[m]) + off;
+                        if (ReadProcessMemory(hProc, remoteFn, prologue, sizeof(prologue), &got) &&
+                            IsEtwEventWritePatched(prologue, got)) {
+                            etwPatched = true;
+                        }
+                    }
                 }
             }
         }
 
-        if (amsiPatched || (etwPatched && isSacrificial)) {
+        bool canFlagStandaloneEtw = (isSacrificial || (isUnsigned && !isTrustedSigned && !IsStandardJitHostProcess(nameLow)));
+        if (amsiPatched || (etwPatched && canFlagStandaloneEtw)) {
             Finding f;
             f.category = Category::AMSI_ETW_BYPASS;
             f.severity = Severity::CRITICAL;
@@ -605,7 +695,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
                 ? "В памяти процесса одновременно пропатчены AmsiScanBuffer и системная телеметрия EtwEventWrite"
                 : "В памяти процесса пропатчен антивирусный интерфейс AmsiScanBuffer / EtwEventWrite";
             f.pid = proc.pid;
-            if (!IsLegitWindowsSystemPath(proc.full_path)) f.file_path = proc.full_path;
+            if (!IsVerifiedSystemBinary(proc.full_path)) f.file_path = proc.full_path;
             out.push_back(std::move(f));
         }
 
@@ -632,7 +722,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
     size_t totalRwScanned = 0;
     size_t totalImageScanned = 0;
     const size_t maxExecScanBytes = 32 * 1024 * 1024;
-    const size_t maxRwScanBytes   = 8 * 1024 * 1024;
+    const size_t maxRwScanBytes   = 32 * 1024 * 1024;
     const size_t maxImageScanBytes = 24 * 1024 * 1024;
 
     bool reportedReflectivePE = false;
@@ -655,11 +745,11 @@ void MemoryAndProcessScanner::InspectSingleProcess(
         bool needImageScan = (isSacrificial || !peInfo.is_valid_pe || !std::filesystem::exists(proc.full_path));
         bool inspectExec = (isPriv && isExec && totalExecScanned < maxExecScanBytes);
         bool inspectRw   = (isPriv && !isExec && isUnsigned &&
-                            mbi.RegionSize <= 2 * 1024 * 1024 && totalRwScanned < maxRwScanBytes);
+                            mbi.RegionSize <= 32 * 1024 * 1024 && totalRwScanned < maxRwScanBytes);
         bool inspectImg  = (isImgOrMap && isUnsigned && !isTrustedSigned && needImageScan &&
-                            !IsLegitWindowsSystemPath(proc.full_path) && totalImageScanned < maxImageScanBytes);
+                            !IsVerifiedSystemBinary(proc.full_path) && totalImageScanned < maxImageScanBytes);
 
-        if ((!inspectExec && !inspectRw && !inspectImg) || mbi.RegionSize > 16 * 1024 * 1024) continue;
+        if ((!inspectExec && !inspectRw && !inspectImg) || mbi.RegionSize > 32 * 1024 * 1024) continue;
 
         if (inspectImg && !inspectExec && !inspectRw) {
             wchar_t mapBuf[MAX_PATH * 2]{};
@@ -698,7 +788,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             f.reason = "Исполняемый PE-модуль загружен напрямую в приватную память в обход загрузчика Windows";
             f.pid = proc.pid;
             f.dumped_mem_path = dumped;
-            if (!IsLegitWindowsSystemPath(proc.full_path)) f.file_path = proc.full_path;
+            if (!IsVerifiedSystemBinary(proc.full_path)) f.file_path = proc.full_path;
             out.push_back(std::move(f));
         }
 
@@ -714,7 +804,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
                 f.reason = "В памяти процесса обнаружен криптографический/структурный маркер RAT: " + stHit.detail;
                 f.pid = proc.pid;
                 f.dumped_mem_path = dumped;
-                if (!IsLegitWindowsSystemPath(proc.full_path)) f.file_path = proc.full_path;
+                if (!IsVerifiedSystemBinary(proc.full_path)) f.file_path = proc.full_path;
                 out.push_back(std::move(f));
             }
         }
@@ -747,7 +837,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
                 f.reason = "В ОЗУ процесса обнаружен код RAT (" + yh.rule_name + ")";
                 f.pid = proc.pid;
                 f.dumped_mem_path = dumped;
-                if (!IsLegitWindowsSystemPath(proc.full_path)) f.file_path = proc.full_path;
+                if (!IsVerifiedSystemBinary(proc.full_path)) f.file_path = proc.full_path;
                 out.push_back(std::move(f));
             }
         }

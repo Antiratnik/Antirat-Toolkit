@@ -1,6 +1,7 @@
 #include "remediator.hpp"
 #include "mem_scanner.hpp"
 #include "pe_trust.hpp"
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <objbase.h>
 #include <wbemidl.h>
@@ -277,7 +278,7 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
         if (path.empty()) return;
         if (IsLegitWindowsSystemPath(path)) {
             TrustStatus tr = VerifyFileTrust(path);
-            if (tr == TrustStatus::TRUSTED_MICROSOFT) return;
+            if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) return;
         }
         if (!handledFiles.insert(ToLowerW(path)).second) return;
         std::string msg;
@@ -394,6 +395,12 @@ bool Remediator::QuarantineFile(const std::wstring& src_path, const std::string&
                        : "Не удалось удалить символьную ссылку";
         return unlinked != FALSE;
     }
+
+    std::wstring mutablePath = src_path;
+    SetNamedSecurityInfoW(mutablePath.data(), SE_FILE_OBJECT,
+                          DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                          nullptr, nullptr, nullptr, nullptr);
+    SetFileAttributesW(src_path.c_str(), FILE_ATTRIBUTE_NORMAL);
 
     HANDLE hSrc = CreateFileW(src_path.c_str(), GENERIC_READ,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -517,10 +524,34 @@ bool Remediator::CleanRegistryFinding(const Finding& f, std::string& msg) {
     if (f.reg_delete_entire_key) {
         LONG st = RegDeleteTreeW(root, f.reg_subkey.c_str());
         if (st == ERROR_SUCCESS) {
-            msg = "Удалена ветка перехвата COM / UAC Bypass: " + WideToUtf8(f.reg_subkey);
+            msg = "Удалена вредоносная ветка реестра: " + WideToUtf8(f.reg_subkey);
             return true;
         }
         msg = "Ошибка удаления ветки реестра (код " + std::to_string(st) + ")";
+        return false;
+    }
+
+    if (ToLowerW(f.reg_value) == L"appinit_dlls") {
+        bool anyCleaned = false;
+        for (REGSAM wow : {KEY_WOW64_64KEY, KEY_WOW64_32KEY}) {
+            HKEY hAi = nullptr;
+            if (RegOpenKeyExW(root, f.reg_subkey.c_str(), 0, KEY_SET_VALUE | wow, &hAi) == ERROR_SUCCESS) {
+                const wchar_t emptyStr[] = L"";
+                DWORD zeroVal = 0;
+                DWORD oneVal = 1;
+                if (RegSetValueExW(hAi, L"AppInit_DLLs", 0, REG_SZ, reinterpret_cast<const BYTE*>(emptyStr), sizeof(wchar_t)) == ERROR_SUCCESS) {
+                    anyCleaned = true;
+                }
+                RegSetValueExW(hAi, L"LoadAppInit_DLLs", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zeroVal), sizeof(DWORD));
+                RegSetValueExW(hAi, L"RequireSignedAppInit_DLLs", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&oneVal), sizeof(DWORD));
+                RegCloseKey(hAi);
+            }
+        }
+        if (anyCleaned) {
+            msg = "Очищен перехват AppInit_DLLs и отключена автозагрузка неподписанных DLL (LoadAppInit_DLLs=0)";
+            return true;
+        }
+        msg = "Отказано в очистке AppInit_DLLs (запустите от Администратора)";
         return false;
     }
 

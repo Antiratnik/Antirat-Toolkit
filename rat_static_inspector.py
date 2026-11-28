@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import zipfile
 import zlib
@@ -41,7 +42,9 @@ GCP_SA_EMAIL_RE = re.compile(rb"[a-zA-Z0-9._-]+@[a-zA-Z0-9_-]+\.iam\.gserviceacc
 
 AMSI_PATCH_PATTERNS = [
     bytes.fromhex("b857000780488b04244883c408ffe0"),
+    bytes.fromhex("b857000780c21800"),
 ]
+AMSI_OBF_PATCH_RE = re.compile(rb"\xb8[\x00-\xff]{2}\x07\x80\x66\xb8[\x00-\xff]{2}\xb0\x57[\xc3\xc2]", re.DOTALL)
 
 X509_RAT_CNS = {
     b"AsyncRAT Server": "AsyncRAT",
@@ -353,12 +356,225 @@ def unpack_zip_buffer_in_memory(
     raise RuntimeError("Не удалось открыть защищённый паролем архив ZIP")
 
 
+def _resolve_7z_cli() -> Path | None:
+    local_cand = get_app_root() / "tools" / "7z" / "7z.exe"
+    if local_cand.is_file():
+        return local_cand
+    found = shutil.which("7z") or shutil.which("7z.exe")
+    if found:
+        return Path(found)
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_key, "")
+        if base:
+            cand = Path(base) / "7-Zip" / "7z.exe"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _resolve_unrar_cli() -> Path | None:
+    found = shutil.which("unrar") or shutil.which("UnRAR.exe")
+    if found:
+        return Path(found)
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_key, "")
+        if base:
+            cand = Path(base) / "WinRAR" / "UnRAR.exe"
+            if cand.is_file():
+                return cand
+    return None
+
+
+def unpack_rar_or_7z_path_in_memory(
+    archive_path: Path,
+    archive_display_name: str,
+    passwords: list[bytes],
+) -> tuple[bytes, str, int]:
+    disk_sz = archive_path.stat().st_size
+    if disk_sz > MAX_ZIP_ARCHIVE_BYTES:
+        raise RuntimeError("Архив превышает лимит 128 МБ для безопасного разбора в ОЗУ")
+
+    pw_strs: list[str] = [""]
+    for pw in passwords:
+        try:
+            s = pw.decode("utf-8", errors="ignore")
+            if s and s not in pw_strs:
+                pw_strs.append(s)
+        except Exception:
+            pass
+    for extra_pw in ("infected", "123", "1234", "malware"):
+        if extra_pw not in pw_strs:
+            pw_strs.append(extra_pw)
+
+    pref_exts = {".exe", ".dll", ".scr", ".com", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".lnk", ".bin"}
+    no_win = 0x08000000 if os.name == "nt" else 0
+
+    sevenz = _resolve_7z_cli()
+    if sevenz is not None:
+        for pw_s in pw_strs:
+            proc_l = subprocess.run(
+                [str(sevenz), "l", "-slt", "-y", f"-p{pw_s}", str(archive_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+                creationflags=no_win,
+            )
+            if proc_l.returncode != 0 or "Path =" not in proc_l.stdout:
+                continue
+
+            entries: list[tuple[str, int]] = []
+            cur_path = ""
+            cur_folder = False
+            cur_size = 0
+            in_items = False
+            for raw_line in proc_l.stdout.splitlines():
+                line = raw_line.strip()
+                if line.startswith("----------"):
+                    in_items = True
+                    cur_path, cur_folder, cur_size = "", False, 0
+                    continue
+                if not in_items:
+                    continue
+                if not line:
+                    if cur_path and not cur_folder and cur_size > 0:
+                        entries.append((cur_path, cur_size))
+                    cur_path, cur_folder, cur_size = "", False, 0
+                    continue
+                if line.startswith("Path = "):
+                    cur_path = line[7:].strip()
+                elif line.startswith("Folder = "):
+                    cur_folder = line[9:].strip() == "+"
+                elif line.startswith("Size = "):
+                    try:
+                        cur_size = int(line[7:].strip())
+                    except ValueError:
+                        cur_size = 0
+            if cur_path and not cur_folder and cur_size > 0:
+                entries.append((cur_path, cur_size))
+
+            if not entries:
+                continue
+
+            entries.sort(
+                key=lambda item: (
+                    1 if Path(item[0].replace("\\", "/")).suffix.lower() in pref_exts else 0,
+                    item[1],
+                ),
+                reverse=True,
+            )
+            chosen_rel, chosen_sz = entries[0]
+            if chosen_sz > MAX_UNPACKED_RAM_BYTES:
+                raise RuntimeError("Заблокирована потенциальная архивная бомба (>64 МБ)")
+
+            p_ext = subprocess.Popen(
+                [str(sevenz), "x", "-so", "-y", f"-p{pw_s}", str(archive_path), chosen_rel],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=no_win,
+            )
+            try:
+                data = p_ext.stdout.read(MAX_UNPACKED_RAM_BYTES + 1) if p_ext.stdout else b""
+                if len(data) > MAX_UNPACKED_RAM_BYTES:
+                    p_ext.kill()
+                    raise RuntimeError("Заблокирована потенциальная архивная бомба (>64 МБ)")
+                p_ext.wait(timeout=20)
+            except Exception:
+                p_ext.kill()
+                raise
+            if p_ext.returncode == 0 and data:
+                clean_inner = Path(chosen_rel.replace("\\", "/")).name or "payload.bin"
+                return data, f"{archive_display_name}::{clean_inner}", len(data)
+
+    unrar = _resolve_unrar_cli()
+    if unrar is not None and archive_display_name.lower().endswith(".rar"):
+        for pw_s in pw_strs:
+            pw_arg = f"-p{pw_s}" if pw_s else "-p-"
+            proc_l = subprocess.run(
+                [str(unrar), "lb", pw_arg, str(archive_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+                creationflags=no_win,
+            )
+            names = [ln.strip() for ln in proc_l.stdout.splitlines() if ln.strip()]
+            if proc_l.returncode != 0 or not names:
+                continue
+            names.sort(
+                key=lambda nm: (1 if Path(nm.replace("\\", "/")).suffix.lower() in pref_exts else 0, len(nm)),
+                reverse=True,
+            )
+            chosen_rel = names[0]
+            p_ext = subprocess.Popen(
+                [str(unrar), "p", "-inul", pw_arg, str(archive_path), chosen_rel],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=no_win,
+            )
+            try:
+                data = p_ext.stdout.read(MAX_UNPACKED_RAM_BYTES + 1) if p_ext.stdout else b""
+                if len(data) > MAX_UNPACKED_RAM_BYTES:
+                    p_ext.kill()
+                    raise RuntimeError("Заблокирована потенциальная архивная бомба (>64 МБ)")
+                p_ext.wait(timeout=20)
+            except Exception:
+                p_ext.kill()
+                raise
+            if p_ext.returncode == 0 and data:
+                clean_inner = Path(chosen_rel.replace("\\", "/")).name or "payload.bin"
+                return data, f"{archive_display_name}::{clean_inner}", len(data)
+
+    if sevenz is None and unrar is None:
+        raise RuntimeError("Для распаковки .rar/.7z в памяти требуется установленный 7-Zip или WinRAR")
+    raise RuntimeError("Не удалось распаковать архив .rar/.7z (возможно, неверный пароль)")
+
+
+def unpack_archive_buffer_in_memory(
+    raw_bytes: bytes,
+    archive_name: str,
+    passwords: list[bytes],
+) -> tuple[bytes, str, int]:
+    low_name = archive_name.lower()
+    if low_name.endswith(".zip") or raw_bytes[:4] == b"PK\x03\x04":
+        return unpack_zip_buffer_in_memory(raw_bytes, archive_name, passwords)
+    if low_name.endswith((".rar", ".7z")) or raw_bytes[:6] in (b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c"):
+        suffix = ".7z" if (low_name.endswith(".7z") or raw_bytes[:6] == b"7z\xbc\xaf\x27\x1c") else ".rar"
+        fd, tmp_p = tempfile.mkstemp(prefix="antirat_arc_", suffix=suffix)
+        os.close(fd)
+        tmp_path = Path(tmp_p)
+        try:
+            tmp_path.write_bytes(raw_bytes)
+            return unpack_rar_or_7z_path_in_memory(tmp_path, archive_name, passwords)
+        finally:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return raw_bytes, archive_name, len(raw_bytes)
+
+
 def load_target_bytes_in_memory(filepath: Path, zip_passwords: list[bytes]) -> tuple[bytes, str, int]:
-    if filepath.suffix.lower() == ".zip":
+    ext_low = filepath.suffix.lower()
+    if ext_low == ".zip":
         zip_disk_sz = filepath.stat().st_size
         if zip_disk_sz > MAX_ZIP_ARCHIVE_BYTES:
             raise RuntimeError("Архив превышает лимит 128 МБ для безопасного разбора в ОЗУ")
         return unpack_zip_buffer_in_memory(filepath.read_bytes(), filepath.name, zip_passwords)
+
+    with filepath.open("rb") as f_magic:
+        magic8 = f_magic.read(8)
+    if magic8[:4] == b"PK\x03\x04":
+        zip_disk_sz = filepath.stat().st_size
+        if zip_disk_sz > MAX_ZIP_ARCHIVE_BYTES:
+            raise RuntimeError("Архив превышает лимит 128 МБ для безопасного разбора в ОЗУ")
+        return unpack_zip_buffer_in_memory(filepath.read_bytes(), filepath.name, zip_passwords)
+    if ext_low in (".rar", ".7z") or magic8[:6] in (b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c"):
+        return unpack_rar_or_7z_path_in_memory(filepath, filepath.name, zip_passwords)
 
     file_size = filepath.stat().st_size
     with filepath.open("rb") as f:
@@ -392,6 +608,13 @@ def extract_x509_rat_certificate(raw: bytes) -> dict[str, Any] | None:
                 fam = X509_RAT_CNS[cn_bytes]
                 return {
                     "rat_family": fam,
+                    "cipher": "Embedded X.509 Mutual-TLS Server Certificate",
+                    "tls_common_name": cn_bytes.decode("ascii", errors="replace"),
+                }
+            cn_low = cn_bytes.lower()
+            if b"liberium" in cn_low or b"liberix" in cn_low:
+                return {
+                    "rat_family": "Liberium RAT",
                     "cipher": "Embedded X.509 Mutual-TLS Server Certificate",
                     "tls_common_name": cn_bytes.decode("ascii", errors="replace"),
                 }
@@ -759,6 +982,127 @@ def run_yara_static(data: bytes, rules_dir: Path) -> list[dict[str, str]]:
     return hits
 
 
+def try_decrypt_liberium_bijection_config(dn: dnfile.dnPE, user_strings: list[str]) -> dict[str, Any] | None:
+    perm95 = [
+        s
+        for s in user_strings[:300]
+        if len(s) == 95 and len(set(s)) == 95 and all(0x20 <= ord(c) <= 0x7E for c in s)
+    ]
+    if len(perm95) < 2:
+        return None
+
+    host_port_re = re.compile(r"^([A-Za-z0-9.-]+\.[A-Za-z]{2,12}|\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$")
+
+    for i, a_src in enumerate(perm95[:6]):
+        for j, a_dst in enumerate(perm95[:6]):
+            if i == j:
+                continue
+            trans = str.maketrans(a_src, a_dst)
+            decoded = [s.translate(trans) for s in user_strings[:260] if s not in (a_src, a_dst)]
+            dec_set = set(decoded)
+
+            has_amsi = "AmsiScanBuffer" in dec_set
+            has_etw = "EtwEventWrite" in dec_set
+            has_markers = any(
+                m in dec_set
+                for m in ("AppInit_DLLs", "SaveInvoke", "Plugin.Plugin", "Software\\gogoduck", "TrustedInsraller")
+            )
+            if not ((has_amsi and has_etw and has_markers) or (has_markers and (has_amsi or has_etw))):
+                continue
+
+            c2_hosts: list[str] = []
+            install_paths: list[str] = []
+            sched_tasks: list[str] = []
+            ver_str = ""
+            mutex_val = ""
+
+            for idx_d, ds in enumerate(decoded):
+                for part in ds.split(","):
+                    part = part.strip()
+                    m_hp = host_port_re.match(part)
+                    if m_hp and 1 <= int(m_hp.group(2)) <= 65535:
+                        c2_hosts.append(part)
+                if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", ds) and not ver_str:
+                    ver_str = ds
+                    if idx_d + 1 < len(decoded) and 8 <= len(decoded[idx_d + 1]) <= 48:
+                        mutex_val = decoded[idx_d + 1]
+                if ds.startswith("%") and (ds.lower().endswith(".exe") or ds.lower().endswith(".dll")):
+                    install_paths.append(ds)
+                elif ds.startswith("Microsoft\\") and "\\" in ds:
+                    sched_tasks.append(ds)
+
+            res_blobs: list[tuple[str, bytes]] = []
+            try:
+                for r in dn.net.resources or []:
+                    if isinstance(r.data, (bytes, bytearray)) and len(r.data) >= 64:
+                        res_blobs.append((str(r.name), bytes(r.data)))
+            except Exception:
+                pass
+
+            rc4_key = ""
+            cert_cn = ""
+            stage2_rootkit = ""
+            if res_blobs:
+                key_cands = [s for s in decoded[:80] if 8 <= len(s) <= 48 and " " not in s and "\\" not in s]
+                for cand in key_cands:
+                    kb = cand.encode("utf-8", errors="ignore")
+                    if not kb:
+                        continue
+                    matched_key = False
+                    for _, rdata in res_blobs:
+                        head4 = ARC4.new(kb).decrypt(rdata[:4])
+                        if head4[:2] == b"\x30\x82":
+                            matched_key = True
+                            full_cert = ARC4.new(kb).decrypt(rdata[: min(len(rdata), 16384)])
+                            oid_pos = full_cert.find(b"\x06\x03\x55\x04\x03")
+                            if oid_pos != -1 and oid_pos + 8 <= len(full_cert):
+                                cn_len = full_cert[oid_pos + 6]
+                                if 2 <= cn_len <= 64 and oid_pos + 7 + cn_len <= len(full_cert):
+                                    cert_cn = full_cert[oid_pos + 7 : oid_pos + 7 + cn_len].decode("ascii", errors="replace")
+                        elif head4[:2] == b"MZ":
+                            matched_key = True
+                            full_pe = ARC4.new(kb).decrypt(rdata[: min(len(rdata), 524288)])
+                            if b".0Dev" in full_pe and b"NtQuerySystemInformation" in full_pe:
+                                stage2_rootkit = "Embedded x64 r77 / .0Dev AppInit_DLLs Rootkit"
+                    if matched_key:
+                        rc4_key = cand
+                        break
+
+            fam_label = f"Liberium RAT v{ver_str}" if ver_str else "Liberium RAT"
+            out_cfg: dict[str, Any] = {
+                "rat_family": fam_label,
+                "cipher": ".NET #US 95-Char Bijection + RC4 ManifestResource",
+                "hosts": list(dict.fromkeys(c2_hosts)),
+            }
+            if mutex_val:
+                out_cfg["mutex"] = mutex_val
+            if rc4_key:
+                out_cfg["rc4_resource_key"] = rc4_key
+            if cert_cn:
+                out_cfg["tls_common_name"] = cert_cn
+            if install_paths:
+                out_cfg["install_paths"] = list(dict.fromkeys(install_paths))
+            if sched_tasks:
+                out_cfg["scheduled_tasks"] = list(dict.fromkeys(sched_tasks))
+            if stage2_rootkit:
+                out_cfg["stage2_rootkit"] = stage2_rootkit
+            return out_cfg
+    return None
+
+
+def extract_native_r77_rootkit_static(raw_bytes: bytes) -> dict[str, Any] | None:
+    if len(raw_bytes) >= 0x400 and raw_bytes[:2] == b"MZ":
+        if b".0Dev" in raw_bytes and b"NtQuerySystemInformation" in raw_bytes and (
+            b"ZwQueryDirectoryFile" in raw_bytes or b"NtQueryDirectoryFile" in raw_bytes
+        ):
+            return {
+                "rat_family": "Liberium r77 Rootkit",
+                "module_type": "Usermode API-Hooking AppInit_DLLs Rootkit (.0Dev)",
+                "hooked_apis": ["NtQuerySystemInformation", "ZwQueryDirectoryFile"],
+            }
+    return None
+
+
 def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
     info: dict[str, Any] = {
         "is_dotnet": False,
@@ -883,6 +1227,8 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
     cfg = try_decrypt_xworm_config(user_strings)
     if not cfg:
         cfg = try_decrypt_async_quasar_pulsar_liberium_config(user_strings, custom_salts)
+    if not cfg:
+        cfg = try_decrypt_liberium_bijection_config(dn, user_strings)
     if cfg:
         info["extracted_config"] = cfg
 
@@ -1046,7 +1392,9 @@ def inspect_bytes_static(
     pe_only = core_bytes[: len(core_bytes) - min(overlay_size, 65536)] if overlay_size > 0 else core_bytes
     yara_hits = run_yara_static(pe_only, rules_dir)
     result["rat_yara_hits"] = yara_hits
-    result["amsi_patch_found"] = any(p in core_bytes for p in AMSI_PATCH_PATTERNS)
+    result["amsi_patch_found"] = any(p in core_bytes for p in AMSI_PATCH_PATTERNS) or bool(
+        AMSI_OBF_PATCH_RE.search(core_bytes)
+    )
 
     tg_tokens = set(m.decode("ascii") for m in TG_TOKEN_RE.findall(core_bytes))
     tg_tokens.update(m.decode("ascii") for m in TG_TOKEN_RE.findall(core_bytes[::2]))
@@ -1056,6 +1404,8 @@ def inspect_bytes_static(
     result["discord_rat_c2_webhooks"] = sorted(webhooks)
 
     extracted_native_cfg = extract_x509_rat_certificate(core_bytes)
+    if not extracted_native_cfg:
+        extracted_native_cfg = extract_native_r77_rootkit_static(core_bytes)
     if not extracted_native_cfg:
         extracted_native_cfg = extract_sheetrat_c2_static(core_bytes)
     if not extracted_native_cfg:

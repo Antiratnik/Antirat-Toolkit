@@ -85,6 +85,10 @@ StructuralHit CheckX509RatCertificates(const uint8_t* data, size_t len) {
                         return {true, sig.family, "Встроенный TLS-сертификат управления RAT (X.509 CN=" + cnVal + ")"};
                     }
                 }
+                std::string cnLow = ToLowerA(cnVal);
+                if (cnLow.find("liberium") != std::string::npos || cnLow.find("liberix") != std::string::npos) {
+                    return {true, "Windows.RAT.Liberium", "Встроенный TLS-сертификат управления RAT (X.509 CN=" + cnVal + ")"};
+                }
             }
         }
         pos = idx + 1;
@@ -311,6 +315,151 @@ StructuralHit CheckDotNetMetadataInvariants(const uint8_t* data, size_t len) {
                 "В потоке строк #US сборки .NET обнаружен сериализатор команд AsyncRAT/VenomRAT"};
     }
 
+    size_t pos = bsjbOff + 16 + verLen + 4;
+    size_t usOff = 0;
+    size_t usSz = 0;
+    for (uint16_t s = 0; s < streamCount; ++s) {
+        if (pos + 12 > len) break;
+        uint32_t sRelOff = 0;
+        uint32_t sLen = 0;
+        std::memcpy(&sRelOff, data + pos, 4);
+        std::memcpy(&sLen, data + pos + 4, 4);
+        pos += 8;
+        size_t nameStart = pos;
+        while (pos < len && data[pos] != 0 && (pos - nameStart) < 32) ++pos;
+        if (pos >= len) break;
+        std::string sName(reinterpret_cast<const char*>(data + nameStart), pos - nameStart);
+        pos = (pos + 4) & ~static_cast<size_t>(3);
+        if (sName == "#US" && bsjbOff + sRelOff < len && sLen > 8 && bsjbOff + sRelOff + sLen <= len) {
+            usOff = bsjbOff + sRelOff;
+            usSz = sLen;
+        }
+    }
+
+    if (usOff != 0 && usSz > 16) {
+        std::vector<std::string> asciiStrings;
+        std::vector<std::string> perm95;
+        size_t p = 1;
+        while (p < usSz && asciiStrings.size() < 512) {
+            uint8_t b0 = data[usOff + p];
+            if (b0 == 0) {
+                ++p;
+                continue;
+            }
+            uint32_t blobLen = 0;
+            if ((b0 & 0x80) == 0) {
+                blobLen = b0;
+                ++p;
+            } else if ((b0 & 0xC0) == 0x80) {
+                if (p + 1 >= usSz) break;
+                blobLen = ((uint32_t)(b0 & 0x3F) << 8) | data[usOff + p + 1];
+                p += 2;
+            } else if ((b0 & 0xE0) == 0xC0) {
+                if (p + 3 >= usSz) break;
+                blobLen = ((uint32_t)(b0 & 0x1F) << 24) | ((uint32_t)data[usOff + p + 1] << 16) |
+                          ((uint32_t)data[usOff + p + 2] << 8) | data[usOff + p + 3];
+                p += 4;
+            } else {
+                break;
+            }
+            if (blobLen <= 1 || p + blobLen > usSz) {
+                p += blobLen;
+                continue;
+            }
+            uint32_t byteCount = blobLen - 1;
+            if ((byteCount % 2) == 0 && byteCount <= 512) {
+                size_t chCount = byteCount / 2;
+                std::string s;
+                s.reserve(chCount);
+                bool allPrintAscii = true;
+                for (size_t k = 0; k < chCount; ++k) {
+                    uint8_t lo = data[usOff + p + k * 2];
+                    uint8_t hi = data[usOff + p + k * 2 + 1];
+                    if (hi != 0 || lo < 0x20 || lo > 0x7E) {
+                        allPrintAscii = false;
+                        break;
+                    }
+                    s.push_back(static_cast<char>(lo));
+                }
+                if (allPrintAscii && !s.empty()) {
+                    if (s.size() == 95 && perm95.size() < 6) {
+                        std::array<bool, 95> seen{};
+                        bool isPerm = true;
+                        for (unsigned char c : s) {
+                            size_t idx = c - 0x20;
+                            if (seen[idx]) {
+                                isPerm = false;
+                                break;
+                            }
+                            seen[idx] = true;
+                        }
+                        if (isPerm) perm95.push_back(s);
+                    } else {
+                        asciiStrings.push_back(std::move(s));
+                    }
+                }
+            }
+            p += blobLen;
+        }
+
+        if (perm95.size() >= 2) {
+            for (size_t i = 0; i < perm95.size(); ++i) {
+                for (size_t j = 0; j < perm95.size(); ++j) {
+                    if (i == j) continue;
+                    std::array<char, 128> lut{};
+                    for (int c = 0; c < 128; ++c) lut[c] = static_cast<char>(c);
+                    for (size_t k = 0; k < 95; ++k) {
+                        lut[static_cast<unsigned char>(perm95[i][k])] = perm95[j][k];
+                    }
+
+                    bool hasAmsi = false;
+                    bool hasEtw = false;
+                    bool hasRatMarker = false;
+                    std::string foundC2;
+
+                    size_t checkCount = std::min<size_t>(asciiStrings.size(), 240);
+                    for (size_t idx = 0; idx < checkCount; ++idx) {
+                        const auto& enc = asciiStrings[idx];
+                        std::string dec;
+                        dec.resize(enc.size());
+                        for (size_t c = 0; c < enc.size(); ++c) {
+                            unsigned char ch = static_cast<unsigned char>(enc[c]);
+                            dec[c] = (ch < 128) ? lut[ch] : enc[c];
+                        }
+                        if (dec == "AmsiScanBuffer") hasAmsi = true;
+                        else if (dec == "EtwEventWrite") hasEtw = true;
+                        else if (dec == "AppInit_DLLs" || dec == "SaveInvoke" || dec == "Plugin.Plugin" ||
+                                 dec == "Software\\gogoduck" || dec.find("xdwd") != std::string::npos) {
+                            hasRatMarker = true;
+                        }
+                        if (foundC2.empty() && dec.find(':') != std::string::npos && dec.size() >= 7 && dec.size() <= 80) {
+                            std::vector<uint8_t> tmp(dec.begin(), dec.end());
+                            tmp.push_back(0);
+                            foundC2 = ExtractValidHostPort(tmp);
+                        }
+                    }
+
+                    if ((hasAmsi && hasEtw && hasRatMarker) || (hasRatMarker && !foundC2.empty() && (hasAmsi || hasEtw))) {
+                        std::string msg = "Декодирована моноалфавитная обфускация .NET #US импланта Liberium RAT";
+                        if (!foundC2.empty()) msg += " (C2: " + foundC2 + ")";
+                        return {true, "Windows.RAT.Liberium", msg};
+                    }
+                }
+            }
+        }
+    }
+
+    return {};
+}
+
+StructuralHit CheckNativeRootkitDll(const uint8_t* data, size_t len) {
+    if (len < 0x400) return {};
+    if (ContainsAscii(data, len, ".0Dev") &&
+        ContainsAscii(data, len, "NtQuerySystemInformation") &&
+        (ContainsAscii(data, len, "ZwQueryDirectoryFile") || ContainsAscii(data, len, "NtQueryDirectoryFile"))) {
+        return {true, "Windows.Rootkit.Liberium_r77",
+                "Модуль пользовательского руткита (.0Dev / r77: перехват NtQuerySystemInformation + ZwQueryDirectoryFile)"};
+    }
     return {};
 }
 
@@ -367,6 +516,10 @@ StructuralHit StructuralRatDetector::AnalyzeBuffer(const uint8_t* data, size_t l
 
     if (auto goHit = CheckGoPclntabImplant(data, len); goHit.matched) {
         return goHit;
+    }
+
+    if (auto rkHit = CheckNativeRootkitDll(data, len); rkHit.matched) {
+        return rkHit;
     }
 
     if (!is_memory_region || (data[0] == 'M' && data[1] == 'Z')) {

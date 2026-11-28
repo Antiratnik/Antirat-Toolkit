@@ -36,6 +36,7 @@ from rat_static_inspector import (
     load_target_bytes_in_memory,
     pack_winzip_aes256_in_memory,
     resolve_die_cli,
+    unpack_archive_buffer_in_memory,
     unpack_zip_buffer_in_memory,
 )
 
@@ -337,8 +338,8 @@ def open_native_file_dialog(owner_hwnd: int) -> str | None:
         return None
     buf_file = ctypes.create_unicode_buffer(4096)
     filter_spec = (
-        "Исполняемые файлы и архивы (*.exe;*.dll;*.scr;*.zip;*.bat;*.cmd;*.ps1;*.vbs;*.js;*.hta;*.lnk;*.bin)\0"
-        "*.exe;*.dll;*.scr;*.zip;*.bat;*.cmd;*.ps1;*.vbs;*.js;*.hta;*.lnk;*.bin\0"
+        "Исполняемые файлы и архивы (*.exe;*.dll;*.scr;*.zip;*.rar;*.7z;*.bat;*.cmd;*.ps1;*.vbs;*.js;*.hta;*.lnk;*.bin)\0"
+        "*.exe;*.dll;*.scr;*.zip;*.rar;*.7z;*.bat;*.cmd;*.ps1;*.vbs;*.js;*.hta;*.lnk;*.bin\0"
         "Все файлы (*.*)\0*.*\0\0"
     )
     buf_filter = ctypes.create_unicode_buffer(filter_spec)
@@ -855,7 +856,7 @@ class AntiRatBackend:
                 selected = self._window.create_file_dialog(
                     dlg_type,
                     allow_multiple=False,
-                    file_types=("Файлы и архивы (*.exe;*.dll;*.scr;*.zip;*.bat;*.cmd;*.ps1;*.vbs;*.js;*.hta;*.lnk;*.bin)", "Все файлы (*.*)"),
+                    file_types=("Файлы и архивы (*.exe;*.dll;*.scr;*.zip;*.rar;*.7z;*.bat;*.cmd;*.ps1;*.vbs;*.js;*.hta;*.lnk;*.bin)", "Все файлы (*.*)"),
                 )
                 if selected:
                     chosen_path = selected[0] if isinstance(selected, (list, tuple)) else str(selected)
@@ -893,10 +894,7 @@ class AntiRatBackend:
             pw = (zip_password or "infected").strip() or "infected"
             pws = [pw.encode("utf-8"), b"infected", b"111", b"malware"]
 
-            if clean_name.lower().endswith(".zip"):
-                core_bytes, virtual_name, full_sz = unpack_zip_buffer_in_memory(raw_bytes, clean_name, pws)
-            else:
-                core_bytes, virtual_name, full_sz = raw_bytes, clean_name, len(raw_bytes)
+            core_bytes, virtual_name, full_sz = unpack_archive_buffer_in_memory(raw_bytes, clean_name, pws)
 
             raw_res = inspect_bytes_static(core_bytes, virtual_name, full_sz, RULES_DIR)
             summary = summarize_raw_inspection(raw_res, clean_name)

@@ -1,4 +1,6 @@
 #include "pe_trust.hpp"
+#include <aclapi.h>
+#include <sddl.h>
 #include <softpub.h>
 #include <wincrypt.h>
 #include <wintrust.h>
@@ -64,36 +66,47 @@ TrustStatus VerifyEmbeddedTrust(const std::wstring& file_path) {
     return TrustStatus::INVALID_SIGNATURE;
 }
 
-TrustStatus VerifyCatalogTrust(const std::wstring& file_path) {
-    HANDLE hFile = CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return TrustStatus::FILE_NOT_FOUND;
+TrustStatus VerifyCatalogTrustWithAlg(HANDLE hFile, const std::wstring& file_path, const wchar_t* hashAlg) {
+    using FnAcquire2 = BOOL(WINAPI*)(HCATADMIN*, const GUID*, PCWSTR, PCCERT_STRONG_SIGN_PARA, DWORD);
+    using FnCalcHash2 = BOOL(WINAPI*)(HCATADMIN, HANDLE, DWORD*, BYTE*, DWORD);
+
+    HMODULE hWinTrust = GetModuleHandleW(L"wintrust.dll");
+    if (!hWinTrust) hWinTrust = LoadLibraryW(L"wintrust.dll");
+    auto pAcquire2 = hWinTrust ? reinterpret_cast<FnAcquire2>(reinterpret_cast<void*>(GetProcAddress(hWinTrust, "CryptCATAdminAcquireContext2"))) : nullptr;
+    auto pCalc2 = hWinTrust ? reinterpret_cast<FnCalcHash2>(reinterpret_cast<void*>(GetProcAddress(hWinTrust, "CryptCATAdminCalcHashFromFileHandle2"))) : nullptr;
 
     HCATADMIN hCatAdmin = nullptr;
-    if (!CryptCATAdminAcquireContext(&hCatAdmin, nullptr, 0)) {
-        CloseHandle(hFile);
-        return TrustStatus::UNSIGNED;
+    bool useV2 = (hashAlg != nullptr && pAcquire2 != nullptr && pCalc2 != nullptr);
+    if (useV2) {
+        if (!pAcquire2(&hCatAdmin, nullptr, hashAlg, nullptr, 0)) return TrustStatus::UNSIGNED;
+    } else {
+        if (!CryptCATAdminAcquireContext(&hCatAdmin, nullptr, 0)) return TrustStatus::UNSIGNED;
     }
 
+    SetFilePointer(hFile, 0, nullptr, FILE_BEGIN);
     DWORD hashLen = 0;
-    CryptCATAdminCalcHashFromFileHandle(hFile, &hashLen, nullptr, 0);
-    if (hashLen == 0) {
+    if (useV2) {
+        pCalc2(hCatAdmin, hFile, &hashLen, nullptr, 0);
+    } else {
+        CryptCATAdminCalcHashFromFileHandle(hFile, &hashLen, nullptr, 0);
+    }
+    if (hashLen == 0 || hashLen > 128) {
         CryptCATAdminReleaseContext(hCatAdmin, 0);
-        CloseHandle(hFile);
         return TrustStatus::UNSIGNED;
     }
 
     std::vector<BYTE> hash(hashLen);
-    if (!CryptCATAdminCalcHashFromFileHandle(hFile, &hashLen, hash.data(), 0)) {
+    BOOL hashOk = useV2
+        ? pCalc2(hCatAdmin, hFile, &hashLen, hash.data(), 0)
+        : CryptCATAdminCalcHashFromFileHandle(hFile, &hashLen, hash.data(), 0);
+    if (!hashOk) {
         CryptCATAdminReleaseContext(hCatAdmin, 0);
-        CloseHandle(hFile);
         return TrustStatus::UNSIGNED;
     }
 
     HCATINFO hCatInfo = CryptCATAdminEnumCatalogFromHash(hCatAdmin, hash.data(), hashLen, 0, nullptr);
     if (!hCatInfo) {
         CryptCATAdminReleaseContext(hCatAdmin, 0);
-        CloseHandle(hFile);
         return TrustStatus::UNSIGNED;
     }
 
@@ -131,8 +144,20 @@ TrustStatus VerifyCatalogTrust(const std::wstring& file_path) {
 
     CryptCATAdminReleaseCatalogContext(hCatAdmin, hCatInfo, 0);
     CryptCATAdminReleaseContext(hCatAdmin, 0);
-    CloseHandle(hFile);
     return result;
+}
+
+TrustStatus VerifyCatalogTrust(const std::wstring& file_path) {
+    HANDLE hFile = CreateFileW(file_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return TrustStatus::FILE_NOT_FOUND;
+
+    TrustStatus res = VerifyCatalogTrustWithAlg(hFile, file_path, L"SHA256");
+    if (res == TrustStatus::UNSIGNED) {
+        res = VerifyCatalogTrustWithAlg(hFile, file_path, nullptr);
+    }
+    CloseHandle(hFile);
+    return res;
 }
 
 double ComputeEntropy(const uint8_t* data, size_t len) {
@@ -189,6 +214,32 @@ TrustStatus VerifyFileTrust(const std::wstring& file_path) {
         g_trust_cache[key] = st;
     }
     return st;
+}
+
+bool IsVerifiedSystemBinary(const std::wstring& file_path) {
+    if (file_path.empty() || !IsLegitWindowsSystemPath(file_path)) return false;
+    TrustStatus tr = VerifyFileTrust(file_path);
+    return tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY;
+}
+
+bool IsOwnedByTrustedInstaller(const std::wstring& file_path) {
+    if (file_path.empty()) return false;
+    PSID pOwner = nullptr;
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    DWORD rc = GetNamedSecurityInfoW(file_path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                     &pOwner, nullptr, nullptr, nullptr, &pSd);
+    if (rc != ERROR_SUCCESS || !pOwner) {
+        if (pSd) LocalFree(pSd);
+        return false;
+    }
+    LPWSTR sidStr = nullptr;
+    bool isTi = false;
+    if (ConvertSidToStringSidW(pOwner, &sidStr) && sidStr) {
+        isTi = (wcsncmp(sidStr, L"S-1-5-80-956008885-", 19) == 0);
+        LocalFree(sidStr);
+    }
+    if (pSd) LocalFree(pSd);
+    return isTi;
 }
 
 PEAnalysis AnalyzePEFile(const std::filesystem::path& file_path) {

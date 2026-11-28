@@ -123,11 +123,13 @@ bool IsUserWritableSuspiciousPath(const std::wstring& path) {
         L"\\appdata\\local\\microsoft\\windows\\explorer\\",
         L"\\appdata\\local\\microsoft\\windows\\",
         L"\\appdata\\local\\discord\\",
+        L"\\appdata\\local\\web\\",
         L"\\appdata\\roaming\\",
         L"\\users\\public\\",
         L"c:\\programdata\\",
         L"c:\\temp\\",
         L"c:\\windows\\temp\\",
+        L"c:\\windows\\xdwd",
         L"\\downloads\\",
         L"\\desktop\\",
         L"\\documents\\"
@@ -402,6 +404,96 @@ std::wstring ParseLnkTargetStatic(const std::filesystem::path& lnk_path) {
     }
     if (curW.size() >= 5) combined += curW;
     return combined;
+}
+
+bool UnhookLocalNtdll() {
+    HMODULE hLocal = GetModuleHandleW(L"ntdll.dll");
+    if (!hLocal) return false;
+
+    struct UString {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR Buffer;
+    };
+    struct ObjAttr {
+        ULONG Length;
+        HANDLE RootDirectory;
+        UString* ObjectName;
+        ULONG Attributes;
+        PVOID SecurityDescriptor;
+        PVOID SecurityQualityOfService;
+    };
+
+    using FnNtOpenSection = LONG(NTAPI*)(PHANDLE, ACCESS_MASK, ObjAttr*);
+    using FnNtMapViewOfSection = LONG(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, DWORD, ULONG, ULONG);
+    using FnNtUnmapViewOfSection = LONG(NTAPI*)(HANDLE, PVOID);
+
+    auto pOpenSec = reinterpret_cast<FnNtOpenSection>(reinterpret_cast<void*>(GetProcAddress(hLocal, "NtOpenSection")));
+    auto pMapSec = reinterpret_cast<FnNtMapViewOfSection>(reinterpret_cast<void*>(GetProcAddress(hLocal, "NtMapViewOfSection")));
+    auto pUnmapSec = reinterpret_cast<FnNtUnmapViewOfSection>(reinterpret_cast<void*>(GetProcAddress(hLocal, "NtUnmapViewOfSection")));
+    if (!pOpenSec || !pMapSec || !pUnmapSec) return false;
+
+    wchar_t secNameBuf[] = L"\\KnownDlls\\ntdll.dll";
+    UString us{};
+    us.Buffer = secNameBuf;
+    us.Length = static_cast<USHORT>((wcslen(secNameBuf)) * sizeof(wchar_t));
+    us.MaximumLength = us.Length + sizeof(wchar_t);
+
+    ObjAttr oa{};
+    oa.Length = sizeof(oa);
+    oa.ObjectName = &us;
+    oa.Attributes = 0x00000040L;
+
+    HANDLE hSection = nullptr;
+    if (pOpenSec(&hSection, SECTION_MAP_READ, &oa) != 0 || !hSection) return false;
+
+    PVOID cleanBase = nullptr;
+    SIZE_T viewSize = 0;
+    if (pMapSec(hSection, GetCurrentProcess(), &cleanBase, 0, 0, nullptr, &viewSize, 1, 0, PAGE_READONLY) != 0 || !cleanBase) {
+        CloseHandle(hSection);
+        return false;
+    }
+
+    bool restored = false;
+    const auto* localBytes = reinterpret_cast<const uint8_t*>(hLocal);
+    const auto* cleanBytes = reinterpret_cast<const uint8_t*>(cleanBase);
+
+    const auto* dosLocal = reinterpret_cast<const IMAGE_DOS_HEADER*>(localBytes);
+    const auto* dosClean = reinterpret_cast<const IMAGE_DOS_HEADER*>(cleanBytes);
+    if (dosLocal->e_magic == IMAGE_DOS_SIGNATURE && dosClean->e_magic == IMAGE_DOS_SIGNATURE &&
+        dosLocal->e_lfanew == dosClean->e_lfanew && dosLocal->e_lfanew > 0 && dosLocal->e_lfanew < 0x400) {
+        const auto* ntLocal = reinterpret_cast<const IMAGE_NT_HEADERS*>(localBytes + dosLocal->e_lfanew);
+        const auto* ntClean = reinterpret_cast<const IMAGE_NT_HEADERS*>(cleanBytes + dosClean->e_lfanew);
+        if (ntLocal->Signature == IMAGE_NT_SIGNATURE && ntClean->Signature == IMAGE_NT_SIGNATURE &&
+            ntLocal->FileHeader.NumberOfSections == ntClean->FileHeader.NumberOfSections) {
+            const auto* secHdr = IMAGE_FIRST_SECTION(ntClean);
+            for (WORD i = 0; i < ntClean->FileHeader.NumberOfSections; ++i) {
+                if (std::memcmp(secHdr[i].Name, ".text", 5) == 0 && (secHdr[i].Characteristics & IMAGE_SCN_CNT_CODE)) {
+                    size_t rva = secHdr[i].VirtualAddress;
+                    size_t sz = std::min<size_t>(secHdr[i].Misc.VirtualSize, secHdr[i].SizeOfRawData);
+                    if (sz > 0 && (viewSize == 0 || rva + sz <= viewSize)) {
+                        auto* dst = const_cast<uint8_t*>(localBytes + rva);
+                        const uint8_t* src = cleanBytes + rva;
+                        if (std::memcmp(dst, src, sz) != 0) {
+                            DWORD oldProt = 0;
+                            if (VirtualProtect(dst, sz, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                                std::memcpy(dst, src, sz);
+                                DWORD dummy = 0;
+                                VirtualProtect(dst, sz, oldProt, &dummy);
+                                FlushInstructionCache(GetCurrentProcess(), dst, sz);
+                                restored = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    pUnmapSec(GetCurrentProcess(), cleanBase);
+    CloseHandle(hSection);
+    return restored;
 }
 
 }

@@ -96,3 +96,34 @@ rule Windows_RAT_Liberium_Liberix_ShadowRoot {
         ($cv1 and ($cv2 or $cv3)) or
         ($ev1 and $ev2 and $ev3 and $ev4)
 }
+
+rule Windows_RAT_Liberium_v18_Obfuscated_Implant {
+    meta:
+        threat_name = "Windows.RAT.Liberium"
+        date = "2026-11-29"
+        severity = 100
+    strings:
+        $clr = "BSJB" ascii
+        $amsi86 = { B8 57 00 07 80 C2 18 00 }
+        $amsi64 = { B8 ?? ?? 07 80 66 B8 ?? ?? B0 57 C3 }
+        $etw86  = { 33 C0 C2 14 00 }
+        $net1 = "X509Certificate2" ascii
+        $net2 = "SslStream" ascii
+        $net3 = "GetManifestResourceStream" ascii
+    condition:
+        $clr and $amsi64 and ($amsi86 or $etw86) and 2 of ($net*)
+}
+
+rule Windows_Rootkit_Liberium_r77_AppInit {
+    meta:
+        threat_name = "Windows.Rootkit.Liberium_r77"
+        date = "2026-11-29"
+        severity = 100
+    strings:
+        $sec = ".0Dev" ascii
+        $hk1 = "NtQuerySystemInformation" ascii
+        $hk2 = "ZwQueryDirectoryFile" ascii
+        $hk3 = "NtQueryDirectoryFile" ascii
+    condition:
+        $sec and $hk1 and ($hk2 or $hk3)
+}

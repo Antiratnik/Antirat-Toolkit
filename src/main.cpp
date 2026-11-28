@@ -104,7 +104,9 @@ int RunStaticFileInspect(const std::filesystem::path& target,
 
     std::cout << "[*] Нативный C++ статический анализ файла (без запуска): "
               << antirat::WideToUtf8(target.wstring()) << "\n";
-    if (antirat::ToLowerW(target.extension().wstring()) != L".zip") {
+    std::wstring extLow = antirat::ToLowerW(target.extension().wstring());
+    bool isArchive = (extLow == L".zip" || extLow == L".rar" || extLow == L".7z");
+    if (!isArchive) {
         antirat::PEAnalysis pe = antirat::AnalyzePEFile(target);
         std::cout << "    - Подпись Authenticode: " << antirat::TrustToString(pe.trust) << "\n"
                   << "    - Формат PE:            " << (pe.is_valid_pe ? (pe.is_64bit ? "PE32+ (x64)" : "PE32 (x86)") : "Не PE")
@@ -130,7 +132,7 @@ int RunStaticFileInspect(const std::filesystem::path& target,
             }
         }
     } else {
-        std::cout << "    - Обнаружен архив .zip: расшифровка и разбор конфигурации строго в ОЗУ...\n";
+        std::cout << "    - Обнаружен архив (" << antirat::WideToUtf8(extLow) << "): распаковка и разбор конфигурации строго в ОЗУ...\n";
     }
 
     std::filesystem::path pyScript = projectRoot / "rat_static_inspector.py";
@@ -164,6 +166,7 @@ int RunStaticFileInspect(const std::filesystem::path& target,
 }
 
 int main(int argc, char* argv[]) {
+    antirat::UnhookLocalNtdll();
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
     for (int i = 1; i < argc; ++i) {

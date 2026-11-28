@@ -131,13 +131,14 @@ std::vector<Finding> NetworkScanner::ScanActiveConnections(std::unordered_set<ui
                        " -> " + remoteIp + ":" + std::to_string(remotePort);
             f.reason = "Активная сессия с известным C2-сервером RAT (" + remoteIp + ")";
             f.pid = row.dwOwningPid;
-            if (!procPath.empty() && !IsLegitWindowsSystemPath(procPath)) f.file_path = procPath;
+            if (!procPath.empty() && !IsVerifiedSystemBinary(procPath)) f.file_path = procPath;
             out.push_back(std::move(f));
             continue;
         }
 
         auto portIt = ratPortMap.find(remotePort);
-        if (portIt != ratPortMap.end() && !procPath.empty() && IsUserWritableSuspiciousPath(procPath)) {
+        if (portIt != ratPortMap.end() && !procPath.empty() &&
+            (IsUserWritableSuspiciousPath(procPath) || (IsLegitWindowsSystemPath(procPath) && !IsVerifiedSystemBinary(procPath)))) {
             std::wstring lowP = ToLowerW(procPath);
             if (lowP.find(L"c:\\programdata\\") == std::wstring::npos) {
                 TrustStatus tr = VerifyFileTrust(procPath);
@@ -148,10 +149,10 @@ std::vector<Finding> NetworkScanner::ScanActiveConnections(std::unordered_set<ui
                     f.family = std::string("RAT.CanonicalPort (") + portIt->second + ")";
                     f.target = WideToUtf8(procPath) + " (PID " + std::to_string(row.dwOwningPid) + ") -> " +
                                remoteIp + ":" + std::to_string(remotePort);
-                    f.reason = "Неподписанный процесс из временной папки держит соединение на порту RAT " +
+                    f.reason = "Неподписанный процесс держит соединение на порту RAT " +
                                std::to_string(remotePort) + " (" + portIt->second + ")";
                     f.pid = row.dwOwningPid;
-                    if (!IsLegitWindowsSystemPath(procPath)) f.file_path = procPath;
+                    if (!IsVerifiedSystemBinary(procPath)) f.file_path = procPath;
                     out.push_back(std::move(f));
                 }
             }

@@ -159,5 +159,6 @@ std::string Sha256File(const std::filesystem::path& p);
 bool HttpDownloadToFile(const std::wstring& url, const std::filesystem::path& dest);
 std::string JsonEscape(const std::string& s);
 std::wstring ParseLnkTargetStatic(const std::filesystem::path& lnk_path);
+bool UnhookLocalNtdll();
 
 }
