@@ -751,12 +751,17 @@ void PersistenceScanner::ScanScheduledTasksXml(std::vector<Finding>& out) const 
             continue;
         }
 
-        if (!exe.empty() && IsUserWritableSuspiciousPath(exe) && std::filesystem::exists(exe)) {
-            auto yHits = yara_.ScanFile(exe);
-            auto stHit = StructuralRatDetector::AnalyzeFile(exe);
+        bool underUserOrDrop = IsUserWritableSuspiciousPath(exe) ||
+                               exeLow.rfind(L"c:\\users\\", 0) == 0 ||
+                               exeLow.rfind(L"c:\\programdata\\", 0) == 0;
+        if (!exe.empty() && underUserOrDrop && !IsOwnExecutableFile(exe) && std::filesystem::exists(exe)) {
             PEAnalysis pe = AnalyzePEFile(exe);
             bool isUnsigned = (pe.trust == TrustStatus::UNSIGNED || pe.trust == TrustStatus::INVALID_SIGNATURE);
-            bool isXWormMinuteTemp = (isUnsigned && inTempDir && (interval == L"PT1M" || interval == L"PT2M"));
+            if (!isUnsigned) continue;
+
+            auto yHits = yara_.ScanFile(exe);
+            auto stHit = StructuralRatDetector::AnalyzeFile(exe);
+            bool isXWormMinuteTemp = (inTempDir && (interval == L"PT1M" || interval == L"PT2M"));
 
             if (!yHits.empty() || stHit.matched || (isUnsigned && (inWebRatExplorer || isXWormMinuteTemp || pe.has_koivm_section || pe.has_critical_proc_import))) {
                 Finding f;
@@ -905,45 +910,104 @@ void PersistenceScanner::ScanRemovableUsbWorms(std::vector<Finding>& out) const 
 }
 
 void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) const {
-    std::vector<std::filesystem::path> dropDirs = {
-        ExpandEnvW(L"%TEMP%"),
-        ExpandEnvW(L"%APPDATA%"),
-        ExpandEnvW(L"%PUBLIC%")
-    };
     static const std::set<std::wstring> scanExts = {
         L".exe", L".dll", L".scr", L".com", L".bin", L".dat"
     };
+    static const std::set<std::wstring> safeSubdirSkip = {
+        L"microsoft", L"google", L"packages", L"package cache", L"programs",
+        L"nvidia", L"amd", L"intel", L"jetbrains", L"pip", L"npm",
+        L"antirat", L"squirreltemp", L"temp", L"cache", L"crashdumps"
+    };
 
-    for (const auto& base : dropDirs) {
+    auto inspectCandidate = [&](const std::filesystem::path& filePath, bool exeOnly) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(filePath, ec)) return;
+        std::wstring ext = ToLowerW(filePath.extension().wstring());
+        if (exeOnly) {
+            if (ext != L".exe" && ext != L".scr") return;
+        } else if (scanExts.count(ext) == 0) {
+            return;
+        }
+
+        auto fsz = std::filesystem::file_size(filePath, ec);
+        if (ec || fsz < 64 || fsz > 24ULL * 1024 * 1024) return;
+        if (IsOwnExecutableFile(filePath)) return;
+
+        TrustStatus tr = VerifyFileTrust(filePath.wstring());
+        if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) return;
+
+        auto stHit = StructuralRatDetector::AnalyzeFile(filePath);
+        if (stHit.matched) {
+            Finding f;
+            f.category = Category::STRUCTURAL_INVARIANT;
+            f.severity = Severity::CRITICAL;
+            f.family = stHit.family;
+            f.target = WideToUtf8(filePath.wstring());
+            f.reason = stHit.detail;
+            f.file_path = filePath.wstring();
+            out.push_back(std::move(f));
+            return;
+        }
+
+        auto hits = yara_.ScanFile(filePath, 24);
+        if (!hits.empty()) {
+            Finding f;
+            f.category = Category::YARA_MATCH;
+            f.severity = hits[0].severity;
+            f.family = hits[0].threat_name;
+            f.target = WideToUtf8(filePath.wstring());
+            f.reason = "Обнаружен модуль RAT на диске (" + hits[0].rule_name + ")";
+            f.file_path = filePath.wstring();
+            out.push_back(std::move(f));
+        }
+    };
+
+    std::vector<std::filesystem::path> flatDirs = {
+        ExpandEnvW(L"%TEMP%"),
+        ExpandEnvW(L"%APPDATA%"),
+        ExpandEnvW(L"%PUBLIC%"),
+        ExpandEnvW(L"%LOCALAPPDATA%\\Discord"),
+        ExpandEnvW(L"%APPDATA%\\Discord"),
+        ExpandEnvW(L"%USERPROFILE%\\Downloads"),
+        ExpandEnvW(L"%USERPROFILE%\\Desktop")
+    };
+
+    for (const auto& base : flatDirs) {
         if (!std::filesystem::exists(base)) continue;
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            std::wstring ext = ToLowerW(entry.path().extension().wstring());
-            if (scanExts.count(ext) == 0) continue;
-
-            if (auto stHit = StructuralRatDetector::AnalyzeFile(entry.path()); stHit.matched) {
-                Finding f;
-                f.category = Category::STRUCTURAL_INVARIANT;
-                f.severity = Severity::CRITICAL;
-                f.family = stHit.family;
-                f.target = WideToUtf8(entry.path().wstring());
-                f.reason = stHit.detail;
-                f.file_path = entry.path().wstring();
-                out.push_back(std::move(f));
-                continue;
+            if (entry.is_regular_file(ec)) {
+                inspectCandidate(entry.path(), false);
+            } else if (entry.is_directory(ec)) {
+                std::wstring dLow = ToLowerW(entry.path().filename().wstring());
+                if (safeSubdirSkip.count(dLow) > 0) continue;
+                int subCount = 0;
+                for (const auto& subEntry : std::filesystem::directory_iterator(entry.path(), ec)) {
+                    if (++subCount > 40) break;
+                    if (subEntry.is_regular_file(ec)) {
+                        inspectCandidate(subEntry.path(), true);
+                    }
+                }
             }
+        }
+    }
 
-            auto hits = yara_.ScanFile(entry.path(), 32);
-            if (!hits.empty()) {
-                Finding f;
-                f.category = Category::YARA_MATCH;
-                f.severity = hits[0].severity;
-                f.family = hits[0].threat_name;
-                f.target = WideToUtf8(entry.path().wstring());
-                f.reason = "Обнаружен модуль RAT на диске (" + hits[0].rule_name + ")";
-                f.file_path = entry.path().wstring();
-                out.push_back(std::move(f));
+    std::filesystem::path localApp = ExpandEnvW(L"%LOCALAPPDATA%");
+    if (std::filesystem::exists(localApp)) {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(localApp, ec)) {
+            if (!entry.is_directory(ec)) continue;
+            std::wstring dLow = ToLowerW(entry.path().filename().wstring());
+            if (safeSubdirSkip.count(dLow) > 0) continue;
+            int subCount = 0;
+            for (const auto& subEntry : std::filesystem::directory_iterator(entry.path(), ec)) {
+                if (++subCount > 40) break;
+                if (!subEntry.is_regular_file(ec)) continue;
+                DWORD attrs = GetFileAttributesW(subEntry.path().c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES &&
+                    ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 || dLow == L"discord")) {
+                    inspectCandidate(subEntry.path(), false);
+                }
             }
         }
     }

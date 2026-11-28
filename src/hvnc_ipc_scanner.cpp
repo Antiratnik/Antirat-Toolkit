@@ -211,7 +211,7 @@ void HvncAndIpcScanner::ScanLiveRatMutexes(std::vector<Finding>& out) const {
     if (mutantTypeIdx == 0xFFFF) return;
 
     static const std::vector<std::pair<std::regex, std::string>> mutexSignatures = {
-        {std::regex(R"(^WEBR_[0-9a-fA-F]{6,16}(_wd)?$)"), "WebRAT_v2.Mutex"},
+        {std::regex(R"(^WEBR_[0-9A-Za-z]{6,24}(_wd)?$)"), "WebRAT_v2.Mutex"},
         {std::regex(R"(.*(Liberium|Liberix|NonEuclid|ShadowRoot|SheetRAT).*)", std::regex::icase), "Liberium_SheetRAT.Mutex"},
         {std::regex(R"(.*(Mutex_RemWatchdog|Remcos_Mutex|Remcos[-_]).*)", std::regex::icase), "Remcos.Mutex"},
         {std::regex(R"(.*(AsyncMutex_|AsyncRAT).*)", std::regex::icase), "AsyncRAT.Mutex"},

@@ -122,12 +122,15 @@ bool IsUserWritableSuspiciousPath(const std::wstring& path) {
         L"\\appdata\\local\\temp\\",
         L"\\appdata\\local\\microsoft\\windows\\explorer\\",
         L"\\appdata\\local\\microsoft\\windows\\",
+        L"\\appdata\\local\\discord\\",
         L"\\appdata\\roaming\\",
         L"\\users\\public\\",
         L"c:\\programdata\\",
         L"c:\\temp\\",
         L"c:\\windows\\temp\\",
-        L"\\downloads\\"
+        L"\\downloads\\",
+        L"\\desktop\\",
+        L"\\documents\\"
     };
     for (const auto& m : markers) {
         if (low.find(m) != std::wstring::npos) {
@@ -137,6 +140,25 @@ bool IsUserWritableSuspiciousPath(const std::wstring& path) {
         }
     }
     return false;
+}
+
+bool IsOwnExecutableFile(const std::filesystem::path& path) {
+    static const std::wstring selfPathLow = []() {
+        wchar_t buf[MAX_PATH * 2]{};
+        GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
+        return ToLowerW(std::wstring(buf));
+    }();
+    static const uintmax_t selfSize = []() -> uintmax_t {
+        std::error_code ec;
+        return std::filesystem::file_size(std::filesystem::path(selfPathLow), ec);
+    }();
+    static const std::string selfHash = Sha256File(std::filesystem::path(selfPathLow));
+
+    if (ToLowerW(path.wstring()) == selfPathLow) return true;
+    std::error_code ec;
+    auto sz = std::filesystem::file_size(path, ec);
+    if (ec || sz != selfSize || selfHash.empty()) return false;
+    return Sha256File(path) == selfHash;
 }
 
 namespace {

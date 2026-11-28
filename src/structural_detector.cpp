@@ -298,9 +298,11 @@ StructuralHit CheckDotNetMetadataInvariants(const uint8_t* data, size_t len) {
     }
 
     if (ContainsWideAscii(data, len, "<Xwormmm>") ||
-        (ContainsWideAscii(data, len, "StartDDos") && ContainsWideAscii(data, len, "savePlugin"))) {
+        ContainsWideAscii(data, len, "<XWormmm>") ||
+        (ContainsWideAscii(data, len, "StartDDos") && ContainsWideAscii(data, len, "savePlugin")) ||
+        (ContainsAscii(data, len, "AlgorithmAES") && ContainsAscii(data, len, "AES_Encryptor") && ContainsAscii(data, len, "AES_Decryptor"))) {
         return {true, "Windows.RAT.XWorm",
-                "В потоке строк #US сборки .NET обнаружен бинарный протокол XWorm RAT"};
+                "В потоке метаданных .NET обнаружен протокол или шифратор конфигурации XWorm RAT"};
     }
 
     if (ContainsWideAscii(data, len, "HVNC_REPLY_MESSAGE") ||
@@ -332,6 +334,10 @@ StructuralHit CheckGoPclntabImplant(const uint8_t* data, size_t len) {
     static constexpr GoRatPkg kGoRats[] = {
         {"webrat-stub/", "Windows.RAT.WebRAT_v2"},
         {"main.acquireAppBoundMasterKey", "Windows.RAT.WebRAT_v2"},
+        {"main.decryptAppBoundKeyCOM", "Windows.RAT.WebRAT_v2"},
+        {"main.startAgentWatchdog", "Windows.RAT.WebRAT_v2"},
+        {"main.runWatchdogSupervisor", "Windows.RAT.WebRAT_v2"},
+        {"main.handleRoflWS", "Windows.RAT.WebRAT_v2"},
         {"salat/tsc.go", "Windows.RAT.WebRAT_Salat"},
         {"bishopfox/sliver/implant", "Windows.RAT.Sliver"},
         {"Spark/client/core", "Windows.RAT.SparkRAT"},

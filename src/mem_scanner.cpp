@@ -432,7 +432,15 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             peInfo.trust = TrustStatus::TRUSTED_MICROSOFT;
         } else {
             peInfo.trust = VerifyFileTrust(proc.full_path);
+            if (peInfo.trust == TrustStatus::UNSIGNED || peInfo.trust == TrustStatus::INVALID_SIGNATURE) {
+                peInfo = AnalyzePEFile(proc.full_path);
+            }
         }
+    }
+
+    if (cmdLow.find(L"--mock-implant") == std::wstring::npos &&
+        !proc.full_path.empty() && IsOwnExecutableFile(proc.full_path)) {
+        return;
     }
 
     bool isTrustedSigned = (peInfo.trust == TrustStatus::TRUSTED_MICROSOFT ||
@@ -503,29 +511,31 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             out.push_back(std::move(f));
         }
 
-        if (auto stHit = StructuralRatDetector::AnalyzeFile(proc.full_path); stHit.matched) {
-            Finding f;
-            f.category = Category::STRUCTURAL_INVARIANT;
-            f.severity = Severity::CRITICAL;
-            f.family = stHit.family;
-            f.target = dispTarget;
-            f.reason = stHit.detail;
-            f.pid = proc.pid;
-            f.file_path = proc.full_path;
-            out.push_back(std::move(f));
-        }
+        if (peInfo.core_pe_size <= 28ULL * 1024 * 1024) {
+            if (auto stHit = StructuralRatDetector::AnalyzeFile(proc.full_path); stHit.matched) {
+                Finding f;
+                f.category = Category::STRUCTURAL_INVARIANT;
+                f.severity = Severity::CRITICAL;
+                f.family = stHit.family;
+                f.target = dispTarget;
+                f.reason = stHit.detail;
+                f.pid = proc.pid;
+                f.file_path = proc.full_path;
+                out.push_back(std::move(f));
+            }
 
-        auto diskHits = yara_.ScanFile(proc.full_path);
-        for (const auto& yh : diskHits) {
-            Finding f;
-            f.category = Category::YARA_MATCH;
-            f.severity = yh.severity;
-            f.family = yh.threat_name;
-            f.target = dispTarget;
-            f.reason = "Совпадение с сигнатурой RAT (" + yh.rule_name + ")";
-            f.pid = proc.pid;
-            f.file_path = proc.full_path;
-            out.push_back(std::move(f));
+            auto diskHits = yara_.ScanFile(proc.full_path, 24);
+            for (const auto& yh : diskHits) {
+                Finding f;
+                f.category = Category::YARA_MATCH;
+                f.severity = yh.severity;
+                f.family = yh.threat_name;
+                f.target = dispTarget;
+                f.reason = "Совпадение с сигнатурой RAT (" + yh.rule_name + ")";
+                f.pid = proc.pid;
+                f.file_path = proc.full_path;
+                out.push_back(std::move(f));
+            }
         }
     }
 
@@ -549,7 +559,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
     static const size_t amsiOff = GetLocalExportOffset(L"amsi.dll", "AmsiScanBuffer");
     static const size_t etwOff  = GetLocalExportOffset(L"ntdll.dll", "EtwEventWrite");
     bool isSacrificial = IsSacrificialRunPeHost(nameLow);
-    bool shouldCheckModules = ((isUnsigned && inDropDir) || isSacrificial);
+    bool shouldCheckModules = (isUnsigned || isSacrificial);
 
     HMODULE mods[512];
     DWORD cbNeeded = 0;
@@ -620,8 +630,10 @@ void MemoryAndProcessScanner::InspectSingleProcess(
     uint8_t* addr = nullptr;
     size_t totalExecScanned = 0;
     size_t totalRwScanned = 0;
+    size_t totalImageScanned = 0;
     const size_t maxExecScanBytes = 32 * 1024 * 1024;
     const size_t maxRwScanBytes   = 8 * 1024 * 1024;
+    const size_t maxImageScanBytes = 24 * 1024 * 1024;
 
     bool reportedReflectivePE = false;
     bool reportedEmbeddedC2 = false;
@@ -638,20 +650,42 @@ void MemoryAndProcessScanner::InspectSingleProcess(
 
         bool isExec = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
         bool isPriv = (mbi.Type == MEM_PRIVATE);
+        bool isImgOrMap = (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED);
 
+        bool needImageScan = (isSacrificial || !peInfo.is_valid_pe || !std::filesystem::exists(proc.full_path));
         bool inspectExec = (isPriv && isExec && totalExecScanned < maxExecScanBytes);
         bool inspectRw   = (isPriv && !isExec && isUnsigned &&
                             mbi.RegionSize <= 2 * 1024 * 1024 && totalRwScanned < maxRwScanBytes);
+        bool inspectImg  = (isImgOrMap && isUnsigned && !isTrustedSigned && needImageScan &&
+                            !IsLegitWindowsSystemPath(proc.full_path) && totalImageScanned < maxImageScanBytes);
 
-        if ((!inspectExec && !inspectRw) || mbi.RegionSize > 16 * 1024 * 1024) continue;
+        if ((!inspectExec && !inspectRw && !inspectImg) || mbi.RegionSize > 16 * 1024 * 1024) continue;
+
+        if (inspectImg && !inspectExec && !inspectRw) {
+            wchar_t mapBuf[MAX_PATH * 2]{};
+            DWORD mapLen = GetMappedFileNameW(hProc, mbi.BaseAddress, mapBuf, MAX_PATH * 2);
+            if (mapLen > 0) {
+                std::wstring mapLow = ToLowerW(std::wstring(mapBuf, mapLen));
+                if (mapLow.find(L"\\windows\\system32\\") != std::wstring::npos ||
+                    mapLow.find(L"\\windows\\syswow64\\") != std::wstring::npos ||
+                    mapLow.find(L"\\windows\\winsxs\\") != std::wstring::npos ||
+                    mapLow.find(L"\\windows\\assembly\\") != std::wstring::npos ||
+                    mapLow.find(L"\\windows\\microsoft.net\\") != std::wstring::npos ||
+                    mapLow.find(L"\\windows\\globalization\\") != std::wstring::npos ||
+                    mapLow.find(L"\\windows\\fonts\\") != std::wstring::npos) {
+                    continue;
+                }
+            }
+        }
 
         std::vector<uint8_t> memBuf(mbi.RegionSize);
         SIZE_T got = 0;
         if (!ReadProcessMemory(hProc, mbi.BaseAddress, memBuf.data(), mbi.RegionSize, &got) || got < 64) {
             continue;
         }
-        if (isExec) totalExecScanned += got;
-        else totalRwScanned += got;
+        if (isPriv && isExec) totalExecScanned += got;
+        else if (isPriv) totalRwScanned += got;
+        else totalImageScanned += got;
 
         if (!reportedReflectivePE && isPriv && isExec && HasValidInMemoryPEHeader(memBuf.data(), got)) {
             reportedReflectivePE = true;
@@ -668,7 +702,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             out.push_back(std::move(f));
         }
 
-        if (!reportedStructuralMem && (isExec || (isUnsigned && inDropDir))) {
+        if (!reportedStructuralMem && (isExec || (isUnsigned && !isTrustedSigned))) {
             if (auto stHit = StructuralRatDetector::AnalyzeBuffer(memBuf.data(), got, true); stHit.matched) {
                 reportedStructuralMem = true;
                 std::wstring dumped = DumpMemoryRegionToDisk(dump_dir, proc.pid, mbi.BaseAddress, memBuf.data(), got);
@@ -685,7 +719,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             }
         }
 
-        if (!reportedEmbeddedC2 && isUnsigned && inDropDir) {
+        if (!reportedEmbeddedC2 && isUnsigned && !isTrustedSigned) {
             std::string c2Hit = ScanBufferForRatC2Endpoint(memBuf.data(), got);
             if (!c2Hit.empty()) {
                 reportedEmbeddedC2 = true;

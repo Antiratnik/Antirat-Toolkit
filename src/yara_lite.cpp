@@ -221,21 +221,34 @@ bool MatchAsciiString(const uint8_t* hay, size_t hayLen, const std::string& need
         return false;
     }
 
-    uint8_t fLow = FoldAscii((uint8_t)needle[0]);
-    for (size_t idx = 0; idx <= limit; ++idx) {
-        if (FoldAscii(hay[idx]) != fLow) continue;
-        bool ok = true;
-        for (size_t k = 1; k < nlen; ++k) {
-            if (FoldAscii(hay[idx + k]) != FoldAscii((uint8_t)needle[k])) {
-                ok = false;
-                break;
+    uint8_t lastFold = FoldAscii((uint8_t)needle[nlen - 1]);
+    size_t shift[256];
+    for (size_t i = 0; i < 256; ++i) shift[i] = nlen;
+    for (size_t i = 0; i + 1 < nlen; ++i) {
+        uint8_t lo = FoldAscii((uint8_t)needle[i]);
+        size_t step = nlen - 1 - i;
+        shift[lo] = step;
+        if (lo >= 'a' && lo <= 'z') shift[lo - 32] = step;
+    }
+
+    size_t idx = 0;
+    while (idx <= limit) {
+        uint8_t lastB = hay[idx + nlen - 1];
+        if (FoldAscii(lastB) == lastFold) {
+            bool ok = true;
+            for (size_t k = 0; k + 1 < nlen; ++k) {
+                if (FoldAscii(hay[idx + k]) != FoldAscii((uint8_t)needle[k])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                bool leftOk  = !fullword || idx == 0 || !IsWordChar(hay[idx - 1]);
+                bool rightOk = !fullword || (idx + nlen >= hayLen) || !IsWordChar(hay[idx + nlen]);
+                if (leftOk && rightOk) return true;
             }
         }
-        if (ok) {
-            bool leftOk  = !fullword || idx == 0 || !IsWordChar(hay[idx - 1]);
-            bool rightOk = !fullword || (idx + nlen >= hayLen) || !IsWordChar(hay[idx + nlen]);
-            if (leftOk && rightOk) return true;
-        }
+        idx += shift[lastB];
     }
     return false;
 }
@@ -271,23 +284,37 @@ bool MatchWideString(const uint8_t* hay, size_t hayLen, const std::string& needl
         return false;
     }
 
-    uint8_t f0 = FoldAscii((uint8_t)needle[0]);
-    for (size_t idx = 0; idx <= limit; ++idx) {
-        if (hay[idx + 1] != 0) continue;
-        if (FoldAscii(hay[idx]) != f0) continue;
+    size_t shift[256];
+    for (size_t i = 0; i < 256; ++i) shift[i] = wlen;
+    for (size_t j = 0; j + 1 < wlen; ++j) {
+        size_t step = wlen - 1 - j;
+        if ((j & 1) == 0) {
+            uint8_t lo = FoldAscii((uint8_t)needle[j / 2]);
+            shift[lo] = step;
+            if (lo >= 'a' && lo <= 'z') shift[lo - 32] = step;
+        } else {
+            shift[0] = step;
+        }
+    }
 
-        bool ok = true;
-        for (size_t k = 1; k < needle.size(); ++k) {
-            if (hay[idx + k * 2 + 1] != 0 || FoldAscii(hay[idx + k * 2]) != FoldAscii((uint8_t)needle[k])) {
-                ok = false;
-                break;
+    size_t idx = 0;
+    while (idx <= limit) {
+        uint8_t lastB = hay[idx + wlen - 1];
+        if (lastB == 0) {
+            bool ok = true;
+            for (size_t k = 0; k < needle.size(); ++k) {
+                if (hay[idx + k * 2 + 1] != 0 || FoldAscii(hay[idx + k * 2]) != FoldAscii((uint8_t)needle[k])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                bool leftOk  = !fullword || idx < 2 || !(hay[idx - 1] == 0 && IsWordChar(hay[idx - 2]));
+                bool rightOk = !fullword || (idx + wlen + 1 >= hayLen) || !(hay[idx + wlen + 1] == 0 && IsWordChar(hay[idx + wlen]));
+                if (leftOk && rightOk) return true;
             }
         }
-        if (ok) {
-            bool leftOk  = !fullword || idx < 2 || !(hay[idx - 1] == 0 && IsWordChar(hay[idx - 2]));
-            bool rightOk = !fullword || (idx + wlen + 1 >= hayLen) || !(hay[idx + wlen + 1] == 0 && IsWordChar(hay[idx + wlen]));
-            if (leftOk && rightOk) return true;
-        }
+        idx += shift[lastB];
     }
     return false;
 }

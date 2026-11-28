@@ -153,6 +153,7 @@ std::wstring ExpandEnvW(const std::wstring& input);
 std::wstring ExtractExecutableFromCommandW(const std::wstring& cmd);
 bool IsUserWritableSuspiciousPath(const std::wstring& path);
 bool IsLegitWindowsSystemPath(const std::wstring& path);
+bool IsOwnExecutableFile(const std::filesystem::path& path);
 std::string Sha256Bytes(const uint8_t* data, size_t len);
 std::string Sha256File(const std::filesystem::path& p);
 bool HttpDownloadToFile(const std::wstring& url, const std::filesystem::path& dest);
