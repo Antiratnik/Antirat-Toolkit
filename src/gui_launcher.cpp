@@ -1,6 +1,10 @@
 #include <windows.h>
+#include <shellapi.h>
 #include <shobjidl.h>
 #include <winhttp.h>
+#if __has_include("self_defense.hpp")
+#include "self_defense.hpp"
+#endif
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -111,16 +115,37 @@ std::wstring ResolveExecutableInPath(const wchar_t* exeName) {
     return {};
 }
 
+bool IsCurrentProcessElevated() {
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+    TOKEN_ELEVATION te{};
+    DWORD sz = sizeof(te);
+    bool ok = GetTokenInformation(hTok, TokenElevation, &te, sz, &sz) != FALSE && te.TokenIsElevated != 0;
+    CloseHandle(hTok);
+    return ok;
 }
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    wchar_t exeBuf[MAX_PATH * 2]{};
+    GetModuleFileNameW(nullptr, exeBuf, MAX_PATH * 2);
+
+    if (!IsCurrentProcessElevated() && (!lpCmdLine || wcsstr(lpCmdLine, L"--no-uac") == nullptr)) {
+        HINSTANCE hSh = ShellExecuteW(nullptr, L"runas", exeBuf, L"--no-uac", nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(hSh) > 32) {
+            return 0;
+        }
+    }
+
+#if __has_include("self_defense.hpp")
+    antirat::EnableSelfDefense(false);
+#endif
     SetCurrentProcessExplicitAppUserModelID(L"AntiRAT.Toolkit.Desktop.v1");
 
     EnsureWebView2Runtime();
 
-    wchar_t exeBuf[MAX_PATH * 2]{};
-    GetModuleFileNameW(nullptr, exeBuf, MAX_PATH * 2);
     std::filesystem::path selfDir = std::filesystem::path(exeBuf).parent_path();
 
     std::filesystem::path standaloneUi = selfDir / L"antirat_ui.exe";

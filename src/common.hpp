@@ -49,7 +49,8 @@ enum class Category {
     STARTUP_FILE,
     SCHEDULED_TASK,
     USB_WORM_LNK,
-    HOSTS_HIJACK
+    HOSTS_HIJACK,
+    BOOTKIT_INTEGRITY
 };
 
 inline const char* CategoryToString(Category c) {
@@ -75,6 +76,7 @@ inline const char* CategoryToString(Category c) {
         case Category::SCHEDULED_TASK:         return "scheduled_task";
         case Category::USB_WORM_LNK:           return "usb_worm_lnk";
         case Category::HOSTS_HIJACK:           return "hosts_hijack";
+        case Category::BOOTKIT_INTEGRITY:      return "bootkit_integrity";
     }
     return "unknown";
 }
@@ -122,6 +124,8 @@ struct Finding {
     std::wstring unhide_dir_path;
     std::wstring dumped_mem_path;
     std::vector<std::string> bad_hosts_lines;
+    bool boot_reboot_needed = false;
+    std::wstring boot_repair_action;
 };
 
 struct PEAnalysis {

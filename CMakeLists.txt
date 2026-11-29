@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(AntiRAT VERSION 1.0.0 LANGUAGES CXX RC)
+project(AntiRAT VERSION 1.1.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,7 @@ add_executable(antirat
     src/hvnc_ipc_scanner.cpp
     src/net_scanner.cpp
     src/persistence_scanner.cpp
+    src/bootkit_scanner.cpp
     src/remediator.cpp
     src/selftest.cpp
     src/antirat.rc

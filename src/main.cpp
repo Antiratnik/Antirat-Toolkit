@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "bootkit_scanner.hpp"
 #include "hvnc_ipc_scanner.hpp"
 #include "mem_scanner.hpp"
 #include "net_scanner.hpp"
@@ -8,6 +9,9 @@
 #include "selftest.hpp"
 #include "structural_detector.hpp"
 #include "yara_lite.hpp"
+#if __has_include("self_defense.hpp")
+#include "self_defense.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -50,7 +54,7 @@ antirat::Severity ParseSeverityArg(const std::string& s) {
 
 void PrintHelp() {
     std::cout
-        << "AntiRAT v1.0 — Специализированный сканер и нейтрализатор RAT\n\n"
+        << "AntiRAT v1.1 — Специализированный сканер и нейтрализатор RAT\n\n"
         << "Использование:\n"
         << "  antirat.exe [режим] [опции]\n\n"
         << "Режимы:\n"
@@ -169,11 +173,18 @@ int main(int argc, char* argv[]) {
     antirat::UnhookLocalNtdll();
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
+    bool isMockImplant = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--mock-implant") {
+            isMockImplant = true;
             return antirat::RunMockImplantPayload();
         }
     }
+#if __has_include("self_defense.hpp")
+    if (!isMockImplant) {
+        antirat::EnableSelfDefense(true);
+    }
+#endif
 
     SetupConsoleUtf8();
 
@@ -199,6 +210,9 @@ int main(int argc, char* argv[]) {
     bool deepScan = false;
     bool scanMem = true;
     bool autoYes = false;
+    bool modeBootRemediate = false;
+    bool triggerReboot = false;
+    bool forceWinRe = false;
     antirat::Severity minSeverity = antirat::Severity::MEDIUM;
     std::filesystem::path reportPath;
     std::filesystem::path targetsFile;
@@ -233,6 +247,12 @@ int main(int argc, char* argv[]) {
             scanMem = false;
         } else if (arg == "--yes" || arg == "-y") {
             autoYes = true;
+        } else if (arg == "--boot-remediate") {
+            modeBootRemediate = true;
+        } else if (arg == "--reboot") {
+            triggerReboot = true;
+        } else if (arg == "--winre") {
+            forceWinRe = true;
         } else if (arg == "--min-severity" && i + 1 < argc) {
             minSeverity = ParseSeverityArg(argv[++i]);
         } else if (arg == "--report" && i + 1 < argc) {
@@ -316,31 +336,46 @@ int main(int argc, char* argv[]) {
 
     antirat::NetworkScanner netScanner;
     size_t c2Count = netScanner.LoadC2IpFeed(rulesDir / "c2_ips.txt");
+    netScanner.LoadC2DomainFeed(rulesDir / "c2_domains.txt");
 
     unsigned int threads = std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
-    std::cout << "[*] Инициализирован движок AntiRAT v1.0:\n"
+    std::cout << "[*] Инициализирован движок AntiRAT v1.1:\n"
               << "    - Потоков сканирования ОЗУ:        " << threads << "\n"
               << "    - Скомпилировано YARA-правил RAT:  " << yara.RuleCount() << " (внешних: " << extRules << ")\n"
               << "    - Несигнатурные детекторы:         X.509 TLS CN + Remcos RC4 + .NET BSJB + Go pclntab + AMSI/ETW\n"
               << "    - Индикаторов C2 IP:               " << c2Count << "\n";
 
+    std::cout << "[PROGRESS] 1/5 Сканирование сети и активных сокетов...\n";
     std::unordered_set<uint32_t> externalTcpPids;
     auto nF = netScanner.ScanActiveConnections(&externalTcpPids);
 
+    std::cout << "[PROGRESS] 2/5 Проверка мьютексов, HVNC и скрытых процессов...\n";
     antirat::HvncAndIpcScanner ipcScanner;
     auto iF = ipcScanner.RunAll();
 
+    std::cout << "[PROGRESS] 3/5 Глубокий анализ ОЗУ и загруженных модулей...\n";
     antirat::MemoryAndProcessScanner memScanner(yara);
     auto mF = memScanner.ScanAllProcesses(scanMem, externalTcpPids, dumpsDir);
 
+    std::cout << "[PROGRESS] 4/5 Аудит автозагрузки, скриптов и файловых путей...\n";
     antirat::PersistenceScanner persistScanner(yara);
     auto pF = persistScanner.RunAll(deepScan);
+
+    bool hasSuspLocal = (!mF.empty() || !iF.empty());
+    auto dnsF = netScanner.ScanDnsCache(hasSuspLocal);
+    nF.insert(nF.end(), std::make_move_iterator(dnsF.begin()), std::make_move_iterator(dnsF.end()));
+
+    std::cout << "[PROGRESS] 5/5 Проверка целостности загрузки (ESP, BCD, TPM, BYOVD)...\n";
+    antirat::BootkitScanner bootScanner(yara);
+    antirat::BootBaselineStatus bootSt{};
+    auto bF = bootScanner.RunAll(&bootSt);
 
     std::vector<antirat::Finding> all;
     all.insert(all.end(), std::make_move_iterator(iF.begin()), std::make_move_iterator(iF.end()));
     all.insert(all.end(), std::make_move_iterator(mF.begin()), std::make_move_iterator(mF.end()));
     all.insert(all.end(), std::make_move_iterator(nF.begin()), std::make_move_iterator(nF.end()));
     all.insert(all.end(), std::make_move_iterator(pF.begin()), std::make_move_iterator(pF.end()));
+    all.insert(all.end(), std::make_move_iterator(bF.begin()), std::make_move_iterator(bF.end()));
 
     std::vector<std::wstring> userExclusions;
     if (!exclusionsFile.empty() && std::filesystem::exists(exclusionsFile)) {
@@ -433,13 +468,29 @@ int main(int argc, char* argv[]) {
                 std::cout << "  [" << (r.success ? "\033[92mOK\033[0m" : "\033[91mFAIL\033[0m")
                           << "] " << r.target << " -> " << r.detail << "\n";
             }
+            bool hasBootItems = false;
+            for (const auto& f : toRemediate) {
+                if (f.category == antirat::Category::BOOTKIT_INTEGRITY) {
+                    hasBootItems = true;
+                    break;
+                }
+            }
+            if (modeBootRemediate || hasBootItems) {
+                std::vector<std::string> bootLogs;
+                bool bOk = antirat::BootkitScanner::RemediateWithReboot(
+                    toRemediate, modeBootRemediate && triggerReboot, modeBootRemediate && forceWinRe, bootLogs, &yara);
+                for (const auto& bl : bootLogs) {
+                    std::cout << "  " << bl << "\n";
+                    remResults.push_back({"BootIntegrity", "Bootkit.Remediation", bOk, bl});
+                }
+            }
         }
     }
 
     if (!reportPath.empty()) {
         std::ofstream rep(reportPath);
         if (rep) {
-            rep << "{\n  \"engine\": \"AntiRAT v1.0\""
+            rep << "{\n  \"engine\": \"AntiRAT v1.1\""
                 << ",\n  \"elevated\": " << (elevated ? "true" : "false")
                 << ",\n  \"elapsed_sec\": " << elapsedSec
                 << ",\n  \"rat_yara_rules\": " << yara.RuleCount()

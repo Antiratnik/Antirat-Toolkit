@@ -315,6 +315,42 @@ StructuralHit CheckDotNetMetadataInvariants(const uint8_t* data, size_t len) {
                 "В потоке строк #US сборки .NET обнаружен сериализатор команд AsyncRAT/VenomRAT"};
     }
 
+    if (ContainsWideAscii(data, len, "OpenRatInst") &&
+        (ContainsWideAscii(data, len, "OpenRatCam") ||
+         ContainsWideAscii(data, len, "OpenRatDisp") ||
+         (ContainsWideAscii(data, len, "fun_msgbox") && ContainsWideAscii(data, len, "fun_taskbar")))) {
+        return {true, "Windows.RAT.OpenRAT",
+                "В потоке метаданных .NET обнаружены артефакты протокола и мьютекса OpenRAT"};
+    }
+
+    if (ContainsWideAscii(data, len, "Local\\WinHostService_") ||
+        ContainsWideAscii(data, len, "BatRat_SecKey_") ||
+        (ContainsAscii(data, len, "Stealer.Salsa.") &&
+         (ContainsWideAscii(data, len, "HostProcessSvchost") || ContainsWideAscii(data, len, "X-Rat-Token")))) {
+        return {true, "Windows.RAT.Bat_sRAT_Salsa",
+                "В потоке метаданных .NET обнаружены маркеры Bat sRAT / Stealer.Salsa"};
+    }
+
+    static const uint8_t kVanishFibKey[8] = {0x01, 0x02, 0x03, 0x05, 0x08, 0x0D, 0x15, 0x22};
+    static const uint8_t kVanishAmsiRet18[8] = {0xB8, 0x57, 0x00, 0x07, 0x80, 0xC2, 0x18, 0x00};
+    if (ContainsBytes(data, len, kVanishFibKey, sizeof(kVanishFibKey)) &&
+        ContainsBytes(data, len, kVanishAmsiRet18, sizeof(kVanishAmsiRet18)) &&
+        ContainsWideAscii(data, len, "vboxservice") &&
+        ContainsWideAscii(data, len, "dnspy")) {
+        return {true, "Windows.RAT.VanishCrypter_Stub",
+                "В сборке .NET обнаружен загрузчик Vanish Cryptor с таблицей Фибоначчи и патчем AMSI"};
+    }
+
+    if (ContainsWideAscii(data, len, "amsi.dll") &&
+        ContainsWideAscii(data, len, "AmsiScanBuffer") &&
+        ContainsAscii(data, len, "VirtualProtect") &&
+        ContainsAscii(data, len, "AesManaged") &&
+        ContainsAscii(data, len, "GZipStream") &&
+        ContainsAscii(data, len, "WriteByte")) {
+        return {true, "Windows.RAT.Loader.AmsiAesGzip",
+                "В сборке .NET обнаружен криптозагрузчик AES+GZip с динамическим патчем AMSI"};
+    }
+
     size_t pos = bsjbOff + 16 + verLen + 4;
     size_t usOff = 0;
     size_t usSz = 0;

@@ -177,3 +177,77 @@ rule Windows_RAT_Discord_Bot_C2 {
     condition:
         ($dc_gw or $dc_api) and (3 of ($cmd*))
 }
+
+rule Windows_RAT_Vanish_ShizoCrypter_Outer {
+    meta:
+        threat_name = "Windows.RAT.VanishCrypter"
+        date = "2026-11-29"
+        severity = 98
+    strings:
+        $bsjb      = "BSJB" ascii
+        $fib_key   = { 01 02 03 05 08 0D 15 22 }
+        $amsi_r18  = { B8 57 00 07 80 C2 18 00 }
+        $amsi_ret  = { B8 57 00 07 80 C3 }
+        $avm1      = "vboxservice" wide ascii nocase
+        $avm2      = "dnspy" wide ascii nocase
+        $avm3      = "processhacker" wide ascii nocase
+        $avm4      = "wireshark" wide ascii nocase
+        $enc_rsrc  = "encrypted.bin" wide ascii
+    condition:
+        $bsjb and $fib_key and ($amsi_r18 or $amsi_ret) and (3 of ($avm*) or $enc_rsrc)
+}
+
+rule Windows_RAT_Bat_sRAT_Vanish_Inner {
+    meta:
+        threat_name = "Windows.RAT.Bat_sRAT_Salsa"
+        date = "2026-11-29"
+        severity = 99
+    strings:
+        $salsa     = "Stealer.Salsa" ascii
+        $tok       = "BatRat_SecKey_" wide ascii
+        $hdr       = "X-Rat-Token" wide ascii
+        $mtx       = "Local\\WinHostService_" wide ascii
+        $shizo     = "Crypter_By_Shizo" ascii
+        $obf       = "XorStringHelper" ascii
+        $persist   = "HostProcessSvchost" wide ascii
+    condition:
+        ($mtx and ($hdr or $tok or $persist)) or ($salsa and $hdr) or ($shizo and $salsa) or ($obf and $hdr and $tok)
+}
+
+rule Windows_RAT_OpenRAT_Client {
+    meta:
+        threat_name = "Windows.RAT.OpenRAT"
+        date = "2026-11-29"
+        severity = 99
+    strings:
+        $mtx       = "OpenRatInst" wide ascii
+        $cam       = "OpenRatCam" wide ascii
+        $disp      = "OpenRatDisp" wide ascii
+        $cmd1      = "fun_msgbox" wide ascii
+        $cmd2      = "fun_taskbar" wide ascii
+        $cmd3      = "fun_swap" wide ascii
+        $cmd4      = "fun_desktop" wide ascii
+        $cmd5      = "fs_ul" wide ascii
+    condition:
+        $mtx and ($cam or $disp or (3 of ($cmd*)))
+}
+
+rule Windows_RAT_Loader_AmsiAesGzip_Stub {
+    meta:
+        threat_name = "Windows.RAT.Loader.AmsiAesGzip"
+        date = "2026-11-29"
+        severity = 95
+    strings:
+        $bsjb      = "BSJB" ascii
+        $amsi      = "AmsiScanBuffer" wide
+        $amsi_dll  = "amsi.dll" wide
+        $vp        = "VirtualProtect" wide ascii
+        $gpa       = "GetProcAddress" wide ascii
+        $lla       = "LoadLibraryA" wide ascii
+        $aes       = "AesManaged" ascii
+        $gzip      = "GZipStream" ascii
+        $asm_load  = "Assembly" ascii
+        $writeb    = "WriteByte" ascii
+    condition:
+        $bsjb and $amsi and $amsi_dll and $vp and $gpa and $lla and $aes and $gzip and $asm_load and $writeb
+}

@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8E9A74B1-4F2C-4D31-9B10-6A8C2E9D1107}
 AppName=AntiRAT
-AppVersion=1.0.0
+AppVersion=1.1.0
 AppPublisher=AntiRAT Toolkit
 DefaultDirName={autopf}\AntiRAT
 DefaultGroupName=AntiRAT

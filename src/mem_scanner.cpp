@@ -250,6 +250,14 @@ std::string ScanBufferForRatC2Endpoint(const uint8_t* buf, size_t len) {
         return "WebRAT Salat TON C2 (" + sl + ")";
     }
 
+    if (hasSubstr("X-Rat-Token") && (hasSubstr(".workers.dev") || hasSubstr("BatRat_SecKey"))) {
+        return "Bat sRAT C2 (Workers/X-Rat-Token)";
+    }
+
+    if (hasSubstr("OpenRatInst") && (hasSubstr("OpenRatCam") || hasSubstr("OpenRatDisp"))) {
+        return "OpenRAT Client Session (OpenRatInst)";
+    }
+
     return {};
 }
 
@@ -550,7 +558,9 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             {std::regex(R"(powershell(\.exe)?\s+.*(-w\s+hidden|-windowstyle\s+hidden).*(downloadstring|frombase64string|iex\s*\())", std::regex::icase),
              "RAT.Stager.HiddenPowerShellDropper", Severity::CRITICAL},
             {std::regex(R"((mshta|regsvr32)(\.exe)?\s+.*(http://|https://))", std::regex::icase),
-             "RAT.Stager.RemoteScriptLoader", Severity::CRITICAL}
+             "RAT.Stager.RemoteScriptLoader", Severity::CRITICAL},
+            {std::regex(R"(tasklist\s+/fi\s+\"pid eq .*find\s+/i\s+.*errorlevel\s+1.*start)", std::regex::icase),
+             "Windows.RAT.Bat_sRAT_Watchdog", Severity::CRITICAL}
         };
         for (const auto& [rx, fam, sev] : cmdRules) {
             if (std::regex_search(cmdUtf8, rx)) {
@@ -742,10 +752,18 @@ void MemoryAndProcessScanner::InspectSingleProcess(
         bool isPriv = (mbi.Type == MEM_PRIVATE);
         bool isImgOrMap = (mbi.Type == MEM_IMAGE || mbi.Type == MEM_MAPPED);
 
+        std::wstring exeLow = ToLowerW(std::filesystem::path(proc.full_path).filename().wstring());
+        bool isLolBinHost = (exeLow == L"powershell.exe" || exeLow == L"pwsh.exe" ||
+                             exeLow == L"msbuild.exe" || exeLow == L"regasm.exe" ||
+                             exeLow == L"installutil.exe" || exeLow == L"regsvcs.exe" ||
+                             exeLow == L"cvtres.exe" || exeLow == L"mshta.exe" ||
+                             exeLow == L"wscript.exe" || exeLow == L"cscript.exe");
+        size_t rwLimit = (isUnsigned || !isTrustedSigned) ? maxRwScanBytes : (8ULL * 1024 * 1024);
+
         bool needImageScan = (isSacrificial || !peInfo.is_valid_pe || !std::filesystem::exists(proc.full_path));
         bool inspectExec = (isPriv && isExec && totalExecScanned < maxExecScanBytes);
-        bool inspectRw   = (isPriv && !isExec && isUnsigned &&
-                            mbi.RegionSize <= 32 * 1024 * 1024 && totalRwScanned < maxRwScanBytes);
+        bool inspectRw   = (isPriv && !isExec && (isUnsigned || isSacrificial || isLolBinHost) &&
+                            mbi.RegionSize <= 32 * 1024 * 1024 && totalRwScanned < rwLimit);
         bool inspectImg  = (isImgOrMap && isUnsigned && !isTrustedSigned && needImageScan &&
                             !IsVerifiedSystemBinary(proc.full_path) && totalImageScanned < maxImageScanBytes);
 
@@ -792,7 +810,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             out.push_back(std::move(f));
         }
 
-        if (!reportedStructuralMem && (isExec || (isUnsigned && !isTrustedSigned))) {
+        if (!reportedStructuralMem && (isExec || isUnsigned || isSacrificial || isLolBinHost)) {
             if (auto stHit = StructuralRatDetector::AnalyzeBuffer(memBuf.data(), got, true); stHit.matched) {
                 reportedStructuralMem = true;
                 std::wstring dumped = DumpMemoryRegionToDisk(dump_dir, proc.pid, mbi.BaseAddress, memBuf.data(), got);

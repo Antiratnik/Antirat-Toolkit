@@ -13,6 +13,7 @@ private:
     void ScanWindowStationDesktops(std::vector<Finding>& out) const;
     void ScanNamedPipesForRatIpc(std::vector<Finding>& out) const;
     void ScanLiveRatMutexes(std::vector<Finding>& out) const;
+    void ScanHiddenProcesses(std::vector<Finding>& out) const;
 };
 
 }

@@ -1,6 +1,7 @@
 #include "hvnc_ipc_scanner.hpp"
 #include "pe_trust.hpp"
 #include <winternl.h>
+#include <tlhelp32.h>
 #include <regex>
 #include <set>
 #include <unordered_map>
@@ -67,6 +68,7 @@ std::vector<Finding> HvncAndIpcScanner::RunAll() const {
     ScanWindowStationDesktops(out);
     ScanNamedPipesForRatIpc(out);
     ScanLiveRatMutexes(out);
+    ScanHiddenProcesses(out);
     return out;
 }
 
@@ -219,6 +221,8 @@ void HvncAndIpcScanner::ScanLiveRatMutexes(std::vector<Finding>& out) const {
         {std::regex(R"(.*(DcRatMutex|DCRAT).*)", std::regex::icase), "DCRat.Mutex"},
         {std::regex(R"(.*(PureHVNC|OrcusRAT|NanoCore|BoratRat|BitRAT|SectopRAT|ArechClient).*)", std::regex::icase), "Modern.RAT.Mutex"},
         {std::regex(R"(.*(XWorm|XenoRAT|NjRAT|LimeRAT|Warzone).*)", std::regex::icase), "Known.RAT.Mutex"},
+        {std::regex(R"(^OpenRatInst$)"), "OpenRAT.Mutex"},
+        {std::regex(R"(^WinHostService_.{1,40}$)"), "Bat_sRAT_Vanish.Mutex"},
         {std::regex(R"(.*ANTIRAT_SELFTEST_RAT_MUTEX.*)", std::regex::icase), "AntiRAT.SelfTest.Mutex"}
     };
 
@@ -283,6 +287,62 @@ void HvncAndIpcScanner::ScanLiveRatMutexes(std::vector<Finding>& out) const {
 
     for (auto& [pid, h] : procHandles) {
         if (h) CloseHandle(h);
+    }
+}
+
+void HvncAndIpcScanner::ScanHiddenProcesses(std::vector<Finding>& out) const {
+    auto takeSnapPids = []() -> std::set<uint32_t> {
+        std::set<uint32_t> pids;
+        HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnap == INVALID_HANDLE_VALUE) return pids;
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(hSnap, &pe)) {
+            do {
+                pids.insert(pe.th32ProcessID);
+            } while (Process32NextW(hSnap, &pe));
+        }
+        CloseHandle(hSnap);
+        return pids;
+    };
+
+    std::set<uint32_t> snap1 = takeSnapPids();
+    if (snap1.empty()) return;
+
+    std::vector<uint32_t> cands;
+    for (uint32_t pid = 8; pid <= 65532; pid += 4) {
+        if (snap1.count(pid) > 0) continue;
+        HANDLE hP = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hP) continue;
+        DWORD ec = 0;
+        if (GetExitCodeProcess(hP, &ec) && ec == STILL_ACTIVE) {
+            cands.push_back(pid);
+        }
+        CloseHandle(hP);
+    }
+    if (cands.empty()) return;
+
+    std::set<uint32_t> snap2 = takeSnapPids();
+    for (uint32_t pid : cands) {
+        if (snap2.count(pid) > 0) continue;
+        HANDLE hP = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hP) continue;
+        DWORD ec = 0;
+        bool alive = GetExitCodeProcess(hP, &ec) != FALSE && ec == STILL_ACTIVE;
+        CloseHandle(hP);
+        if (!alive) continue;
+
+        std::wstring pPath = GetProcImagePathByPid(pid);
+        Finding f;
+        f.category = Category::MEMORY_INJECTION;
+        f.severity = Severity::CRITICAL;
+        f.family = "RAT.Rootkit.HiddenProcess";
+        f.target = (pPath.empty() ? "Hidden PID " + std::to_string(pid) : WideToUtf8(pPath)) +
+                   " (PID " + std::to_string(pid) + ")";
+        f.reason = "Обнаружен скрытый процесс (отсутствует в списке CreateToolhelp32Snapshot — признак DKOM/руткита)";
+        f.pid = pid;
+        if (!pPath.empty() && !IsVerifiedSystemBinary(pPath)) f.file_path = pPath;
+        out.push_back(std::move(f));
     }
 }
 

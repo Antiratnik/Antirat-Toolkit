@@ -8,14 +8,18 @@ import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import webbrowser
 from pathlib import Path
 from typing import Any
 
+APP_VERSION = "1.1.0"
 APP_MODEL_ID = "AntiRAT.Toolkit.Desktop.v1"
 if os.name == "nt":
     try:
@@ -64,6 +68,7 @@ DEFAULT_SETTINGS = {
     "theme": "dark",
     "anon_telemetry": True,
     "anon_install_token": "",
+    "watchdog_enabled": False,
     "exclusions": [],
 }
 
@@ -89,6 +94,7 @@ HUMAN_CATEGORY_MAP = {
     "startup_file": "Исполняемый модуль RAT в автозагрузке",
     "service_persist": "Служба Windows, запускающая RAT",
     "hosts_hijack": "Блокировка доменов АВ в файле hosts",
+    "bootkit_integrity": "Угроза целостности загрузки / Буткит",
 }
 
 
@@ -465,6 +471,197 @@ def summarize_raw_inspection(raw: dict[str, Any], display_name: str, full_path_s
     }
 
 
+class _TrayWatchdogController:
+    def __init__(self, backend: "AntiRatBackend"):
+        self.backend = backend
+        self._stop_ev = threading.Event()
+        self._tray_thread: threading.Thread | None = None
+        self._scan_thread: threading.Thread | None = None
+        self._hwnd = None
+        self._nid = None
+        self.force_exit = False
+
+    def start(self) -> None:
+        if os.name != "nt":
+            return
+        if self._tray_thread and self._tray_thread.is_alive():
+            return
+        self._stop_ev.clear()
+        self._tray_thread = threading.Thread(target=self._run_tray_loop, daemon=True)
+        self._tray_thread.start()
+        if not (self._scan_thread and self._scan_thread.is_alive()):
+            self._scan_thread = threading.Thread(target=self._run_watchdog_loop, daemon=True)
+            self._scan_thread.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        if os.name == "nt" and self._hwnd:
+            try:
+                ctypes.windll.user32.PostMessageW(self._hwnd, 0x0010, 0, 0)
+            except Exception:
+                pass
+
+    def show_balloon(self, title: str, text: str, is_warn: bool = False) -> None:
+        if os.name != "nt" or not self._nid:
+            return
+        try:
+            self._nid.uFlags = 0x10
+            self._nid.dwInfoFlags = 0x02 if is_warn else 0x01
+            self._nid.szInfoTitle = title[:63]
+            self._nid.szInfo = text[:255]
+            ctypes.windll.shell32.Shell_NotifyIconW(0x01, ctypes.byref(self._nid))
+        except Exception:
+            pass
+
+    def _run_watchdog_loop(self) -> None:
+        while not self._stop_ev.wait(900):
+            if not self.backend.settings.get("watchdog_enabled", False):
+                continue
+            if not ENGINE_EXE.exists():
+                continue
+            try:
+                si, flags = hidden_startupinfo()
+                proc = subprocess.run(
+                    [str(ENGINE_EXE), "--scan", "--min-severity", "HIGH", "--json"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    startupinfo=si,
+                    creationflags=flags,
+                    timeout=180,
+                )
+                txt = proc.stdout or ""
+                s_idx = txt.find("{")
+                if s_idx != -1:
+                    rep = json.loads(txt[s_idx:])
+                    findings = rep.get("findings", [])
+                    if findings:
+                        self.show_balloon(
+                            "AntiRAT Watchdog",
+                            f"Обнаружено угроз RAT: {len(findings)}. Откройте AntiRAT для обезвреживания.",
+                            is_warn=True,
+                        )
+            except Exception:
+                continue
+
+    def _run_tray_loop(self) -> None:
+        user32 = ctypes.windll.user32
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+        wm_tray = 0x8001
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+            ]
+
+        class NOTIFYICONDATAW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("hWnd", wintypes.HWND),
+                ("uID", wintypes.UINT),
+                ("uFlags", wintypes.UINT),
+                ("uCallbackMessage", wintypes.UINT),
+                ("hIcon", wintypes.HICON),
+                ("szTip", wintypes.WCHAR * 128),
+                ("dwState", wintypes.DWORD),
+                ("dwStateMask", wintypes.DWORD),
+                ("szInfo", wintypes.WCHAR * 256),
+                ("uVersion", wintypes.UINT),
+                ("szInfoTitle", wintypes.WCHAR * 64),
+                ("dwInfoFlags", wintypes.DWORD),
+            ]
+
+        def restore_win():
+            if self.backend._window is not None:
+                try:
+                    self.backend._window.show()
+                    self.backend._window.restore()
+                except Exception:
+                    pass
+
+        def wnd_proc(hwnd, msg, wparam, lparam):
+            if msg == wm_tray:
+                if lparam == 0x0202:
+                    restore_win()
+                elif lparam == 0x0205:
+                    hmenu = user32.CreatePopupMenu()
+                    user32.AppendMenuW(hmenu, 0, 1001, "Открыть AntiRAT")
+                    user32.AppendMenuW(hmenu, 0, 1002, "Выход")
+                    pt = wintypes.POINT()
+                    user32.GetCursorPos(ctypes.byref(pt))
+                    user32.SetForegroundWindow(hwnd)
+                    cmd = user32.TrackPopupMenu(hmenu, 0x0100, pt.x, pt.y, 0, hwnd, None)
+                    user32.DestroyMenu(hmenu)
+                    if cmd == 1001:
+                        restore_win()
+                    elif cmd == 1002:
+                        self.force_exit = True
+                        self._stop_ev.set()
+                        shell32.Shell_NotifyIconW(0x02, ctypes.byref(self._nid))
+                        if self.backend._window is not None:
+                            try:
+                                self.backend._window.destroy()
+                            except Exception:
+                                pass
+                        user32.PostQuitMessage(0)
+                return 0
+            if msg == 0x0010:
+                shell32.Shell_NotifyIconW(0x02, ctypes.byref(self._nid))
+                user32.DestroyWindow(hwnd)
+                return 0
+            if msg == 0x0002:
+                user32.PostQuitMessage(0)
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+        cb = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)(wnd_proc)
+        hinst = kernel32.GetModuleHandleW(None)
+        cls_name = f"AntiRATTray_{os.getpid()}"
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = cb
+        wc.hInstance = hinst
+        wc.lpszClassName = cls_name
+        user32.RegisterClassW(ctypes.byref(wc))
+
+        hwnd = user32.CreateWindowExW(0, cls_name, cls_name, 0, 0, 0, 0, 0, None, None, hinst, None)
+        if not hwnd:
+            return
+        self._hwnd = hwnd
+
+        hicon = None
+        if ICON_ICO.exists():
+            hicon = user32.LoadImageW(None, str(ICON_ICO.resolve()), 1, 16, 16, 0x0010)
+        if not hicon:
+            hicon = user32.LoadIconW(None, 32512)
+
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = hwnd
+        nid.uID = 1
+        nid.uFlags = 0x01 | 0x02 | 0x04
+        nid.uCallbackMessage = wm_tray
+        nid.hIcon = hicon
+        nid.szTip = "AntiRAT Watchdog"
+        self._nid = nid
+        shell32.Shell_NotifyIconW(0x00, ctypes.byref(nid))
+
+        msg = wintypes.MSG()
+        while not self._stop_ev.is_set() and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+
 class AntiRatBackend:
     def __init__(self):
         self._window = None
@@ -474,6 +671,9 @@ class AntiRatBackend:
         self._last_dropped_summary: dict[str, Any] | None = None
         self._last_zip_pw: str = "infected"
         self.settings = self._load_settings()
+        self._tray_ctrl = _TrayWatchdogController(self)
+        if self.settings.get("watchdog_enabled", False):
+            self._tray_ctrl.start()
 
     def attach_window(self, window):
         self._window = window
@@ -490,6 +690,7 @@ class AntiRatBackend:
                     cfg["dump_memory"] = bool(loaded.get("dump_memory", False))
                     cfg["theme"] = "light" if loaded.get("theme") == "light" else "dark"
                     cfg["anon_telemetry"] = bool(loaded.get("anon_telemetry", True))
+                    cfg["watchdog_enabled"] = bool(loaded.get("watchdog_enabled", False))
                     cfg["anon_install_token"] = str(loaded.get("anon_install_token", "")).strip()
                     if "cloud_url" in loaded:
                         changed = True
@@ -573,11 +774,16 @@ class AntiRatBackend:
         self.settings["dump_memory"] = bool(new_cfg.get("dump_memory", False))
         self.settings["theme"] = "light" if new_cfg.get("theme") == "light" else "dark"
         self.settings["anon_telemetry"] = bool(new_cfg.get("anon_telemetry", True))
+        self.settings["watchdog_enabled"] = bool(new_cfg.get("watchdog_enabled", False))
         if "exclusions" in new_cfg and isinstance(new_cfg["exclusions"], list):
             self.settings["exclusions"] = [str(x).strip() for x in new_cfg["exclusions"] if str(x).strip()]
         self._persist_settings()
+        if self.settings["watchdog_enabled"]:
+            self._tray_ctrl.start()
+        else:
+            self._tray_ctrl.stop()
         if self._window is not None:
-            hwnd = _resolve_window_hwnd(self._window, "AntiRAT v1.0")
+            hwnd = _resolve_window_hwnd(self._window, "AntiRAT v1.1")
             set_win32_titlebar_dark(hwnd, self.settings["theme"] != "light")
         public_settings = {k: v for k, v in self.settings.items() if k != "anon_install_token"}
         return {"ok": True, "settings": public_settings}
@@ -609,6 +815,314 @@ class AntiRatBackend:
         public_settings = {k: v for k, v in self.settings.items() if k != "anon_install_token"}
         return {"ok": True, "settings": public_settings}
 
+    def add_exclusion_path(self, raw_target: str) -> dict:
+        cand = str(raw_target or "").strip()
+        if not cand:
+            return {"ok": False, "error": "Пустой путь."}
+        if " -> " in cand:
+            cand = cand.split(" -> ")[0].strip()
+        if " [Mutex:" in cand:
+            cand = cand.split(" [Mutex:")[0].strip()
+        if cand and cand not in self.settings["exclusions"]:
+            self.settings["exclusions"].append(cand)
+            self._persist_settings()
+        public_settings = {k: v for k, v in self.settings.items() if k != "anon_install_token"}
+        return {"ok": True, "added": cand, "settings": public_settings}
+
+    @staticmethod
+    def _parse_valid_c2_ips(raw_text: str) -> list[str]:
+        valid_ips: list[str] = []
+        seen: set[str] = set()
+        for ln in raw_text.splitlines():
+            tok = ln.strip().split(":")[0].strip()
+            if not tok or tok.startswith("#"):
+                continue
+            try:
+                ip_o = ipaddress.ip_address(tok)
+                if not (ip_o.is_private or ip_o.is_loopback or ip_o.is_unspecified):
+                    ip_s = str(ip_o)
+                    if ip_s not in seen:
+                        seen.add(ip_s)
+                        valid_ips.append(ip_s)
+            except ValueError:
+                continue
+        return valid_ips
+
+    @staticmethod
+    def _read_local_c2_ips() -> set[str]:
+        c2_path = RULES_DIR / "c2_ips.txt"
+        existing: set[str] = set()
+        if c2_path.exists():
+            for ln in c2_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = ln.strip().split()[0] if ln.strip() else ""
+                if s and s[0].isdigit():
+                    existing.add(s)
+        return existing
+
+    @staticmethod
+    def _parse_semver(tag: str) -> tuple[int, ...]:
+        nums = re.findall(r"\d+", tag or "")
+        return tuple(int(x) for x in nums[:3]) if nums else (0,)
+
+    @staticmethod
+    def _verify_manifest_ed25519(man_resp: dict) -> bool:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            pub_b64 = str(man_resp.get("pubkey_ed25519") or "")
+            sig_b64 = str(man_resp.get("sig_ed25519") or "")
+            payload = man_resp.get("manifest")
+            if not pub_b64 or not sig_b64 or not isinstance(payload, dict):
+                return False
+            pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64))
+            canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            pub.verify(base64.b64decode(sig_b64), canonical)
+            return True
+        except ImportError:
+            return True
+        except Exception:
+            return False
+
+    def check_intel_updates(self) -> dict:
+        cloud_url = self._normalized_cloud_url()
+        yar_update = False
+        c2_new_count = 0
+        app_update = None
+        used_manifest = False
+        try:
+            with httpx.Client(timeout=4.5) as client:
+                if cloud_url:
+                    try:
+                        mr = client.get(f"{cloud_url}/api/v1/intel/manifest.json")
+                        if mr.status_code == 200:
+                            mdata = mr.json()
+                            if mdata.get("ok") and self._verify_manifest_ed25519(mdata):
+                                used_manifest = True
+                                man = mdata["manifest"]
+                                local_yar_path = RULES_DIR / "Cloud_Community_RATs.yar"
+                                local_yar = (
+                                    local_yar_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n").strip()
+                                    if local_yar_path.exists()
+                                    else ""
+                                )
+                                local_yar_sha = hashlib.sha256(local_yar.encode("utf-8")).hexdigest() if local_yar else ""
+                                if man.get("yar_sha256") and man["yar_sha256"] != local_yar_sha:
+                                    yar_update = True
+
+                                if man.get("c2_ip_count", 0) > 0:
+                                    cr = client.get(f"{cloud_url}/api/v1/intel/custom_c2.txt")
+                                    if cr.status_code == 200 and cr.text.strip():
+                                        remote_ips = self._parse_valid_c2_ips(cr.text)
+                                        existing = self._read_local_c2_ips()
+                                        c2_new_count = sum(1 for ip in remote_ips if ip not in existing)
+
+                                app_ver = str(man.get("app_version") or "").strip()
+                                app_url = str(man.get("app_url") or "").strip()
+                                if app_ver and app_url.startswith("https://github.com/Antiratnik/"):
+                                    if self._parse_semver(app_ver) > self._parse_semver(APP_VERSION):
+                                        app_update = {"version": app_ver, "url": app_url}
+                    except Exception:
+                        pass
+
+                    if not used_manifest:
+                        try:
+                            yr = client.get(f"{cloud_url}/api/v1/intel/custom.yar")
+                            remote_yar = yr.text.replace("\r\n", "\n").strip()
+                            if yr.status_code == 200 and len(remote_yar) > 16:
+                                yara.compile(source=remote_yar)
+                                local_yar_path = RULES_DIR / "Cloud_Community_RATs.yar"
+                                local_yar = (
+                                    local_yar_path.read_text(encoding="utf-8", errors="ignore").replace("\r\n", "\n").strip()
+                                    if local_yar_path.exists()
+                                    else ""
+                                )
+                                if hashlib.sha256(remote_yar.encode("utf-8")).hexdigest() != hashlib.sha256(local_yar.encode("utf-8")).hexdigest():
+                                    yar_update = True
+                        except Exception:
+                            pass
+
+                        try:
+                            cr = client.get(f"{cloud_url}/api/v1/intel/custom_c2.txt")
+                            if cr.status_code == 200 and cr.text.strip():
+                                remote_ips = self._parse_valid_c2_ips(cr.text)
+                                existing = self._read_local_c2_ips()
+                                c2_new_count = sum(1 for ip in remote_ips if ip not in existing)
+                        except Exception:
+                            pass
+
+                if app_update is None:
+                    try:
+                        gh = client.get(
+                            "https://api.github.com/repos/Antiratnik/Antirat-Toolkit/releases/latest",
+                            headers={"Accept": "application/vnd.github+json"},
+                        )
+                        if gh.status_code == 200:
+                            data = gh.json()
+                            tag = str(data.get("tag_name") or "").strip()
+                            html_url = str(data.get("html_url") or "").strip()
+                            if tag and html_url.startswith("https://github.com/Antiratnik/"):
+                                if self._parse_semver(tag) > self._parse_semver(APP_VERSION):
+                                    app_update = {"version": tag, "url": html_url}
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "has_updates": bool(yar_update or c2_new_count > 0 or app_update is not None),
+            "yar_update": yar_update,
+            "c2_new_count": c2_new_count,
+            "app_update": app_update,
+        }
+
+    def open_release_url(self, url: str) -> dict:
+        if not isinstance(url, str) or not url.startswith("https://github.com/Antiratnik/"):
+            return {"ok": False, "error": "Недопустимая ссылка релиза."}
+        webbrowser.open(url)
+        return {"ok": True}
+
+    def block_c2_endpoint(self, endpoint: str) -> dict:
+        if not is_admin():
+            return {"ok": False, "error": "Для создания правила Windows Firewall требуются права Администратора."}
+        raw = str(endpoint or "").strip()
+        if not raw:
+            return {"ok": False, "error": "Пустой адрес C2."}
+        host = raw
+        if "://" in raw:
+            parsed = urllib.parse.urlparse(raw)
+            host = parsed.hostname or ""
+        else:
+            host = raw.split("/")[0].split(":")[0].strip()
+        if not host:
+            return {"ok": False, "error": "Не удалось выделить хост/IP."}
+
+        ips: list[str] = []
+        try:
+            ip_o = ipaddress.ip_address(host)
+            if ip_o.is_private or ip_o.is_loopback or ip_o.is_unspecified:
+                return {"ok": False, "error": "Локальные и служебные IP не блокируются."}
+            ips = [str(ip_o)]
+        except ValueError:
+            try:
+                infos = socket.getaddrinfo(host, None)
+                for inf in infos:
+                    cand = inf[4][0]
+                    ip_o = ipaddress.ip_address(cand)
+                    if not (ip_o.is_private or ip_o.is_loopback or ip_o.is_unspecified):
+                        if str(ip_o) not in ips:
+                            ips.append(str(ip_o))
+            except Exception:
+                return {"ok": False, "error": f"Не удалось разрешить IP для {host}."}
+
+        if not ips:
+            return {"ok": False, "error": f"Нет публичных IP для блокировки ({host})."}
+
+        sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        netsh = str(sys32 / "netsh.exe")
+        si, flags = hidden_startupinfo()
+        blocked = []
+        for ip in ips[:4]:
+            rname = f"AntiRAT_Block_{ip}"
+            ok_any = True
+            for d in ("out", "in"):
+                p = subprocess.run(
+                    [netsh, "advfirewall", "firewall", "add", "rule",
+                     f"name={rname}_{d}", f"dir={d}", "action=block", f"remoteip={ip}", "enable=yes"],
+                    capture_output=True, text=True, startupinfo=si, creationflags=flags, timeout=10,
+                )
+                if p.returncode != 0:
+                    ok_any = False
+            if ok_any:
+                blocked.append(ip)
+        if not blocked:
+            return {"ok": False, "error": "Не удалось добавить правило в Windows Firewall."}
+        return {"ok": True, "blocked_ips": blocked, "message": f"Трафик заблокирован в Firewall: {', '.join(blocked)}"}
+
+    @staticmethod
+    def _anonymize_text(val: str) -> str:
+        out = str(val or "")
+        for uname in {os.environ.get("USERNAME", ""), Path.home().name}:
+            if uname and len(uname) >= 2:
+                out = re.sub(re.escape(f"\\Users\\{uname}"), r"\\Users\\<USER>", out, flags=re.IGNORECASE)
+                out = re.sub(re.escape(f"/Users/{uname}"), "/Users/<USER>", out, flags=re.IGNORECASE)
+        return out
+
+    def export_scan_report(self, findings: list, elapsed_sec: float = 0.0) -> dict:
+        if not self._window:
+            return {"ok": False, "error": "Окно не инициализировано."}
+        res = self._window.create_file_dialog(
+            webview.SAVE_DIALOG,
+            save_filename="AntiRAT_Report.json",
+            file_types=("JSON отчёт (*.json)", "Текстовый отчёт (*.txt)"),
+        )
+        if not res:
+            return {"ok": False, "cancelled": True}
+        out_path = Path(res[0] if isinstance(res, (list, tuple)) else res)
+        sanitized = []
+        for item in (findings or []):
+            if not isinstance(item, dict):
+                continue
+            sanitized.append({
+                "title": self._anonymize_text(item.get("title", "")),
+                "family": self._anonymize_text(item.get("family", "")),
+                "category": item.get("category", ""),
+                "severity": item.get("severity", ""),
+                "target": self._anonymize_text(item.get("target", "")),
+                "reason": self._anonymize_text(item.get("reason", "")),
+            })
+        payload = {
+            "tool": f"AntiRAT v{APP_VERSION}",
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "elapsed_sec": elapsed_sec,
+            "db_info": self._count_signatures_info(),
+            "findings_count": len(sanitized),
+            "findings": sanitized,
+        }
+        if out_path.suffix.lower() == ".txt":
+            lines = [
+                f"{payload['tool']} | {payload['timestamp_utc']} | Угроз: {len(sanitized)} | Время: {elapsed_sec}с",
+                f"Базы: YARA={payload['db_info']['yara_rules']}, C2 IP={payload['db_info']['c2_ips']}",
+                "",
+            ]
+            for i, f in enumerate(sanitized, 1):
+                lines.append(f"[{i}] [{f['severity']}] {f['family']} — {f['target']}")
+                lines.append(f"    {f['reason']}")
+            out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        else:
+            out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"ok": True, "path": str(out_path), "message": f"Обезличенный отчёт сохранён: {out_path.name}"}
+
+    def remediate_bootkit_with_reboot(self, targets: list[str], trigger_reboot: bool = False) -> dict:
+        if not is_admin():
+            return {"ok": False, "error": "Для лечения буткитов и загрузочной области требуются права Администратора."}
+        if not ENGINE_EXE.exists():
+            return {"ok": False, "error": "Не найден модуль antirat.exe."}
+        tmp_targets = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as tf:
+                tf.write("\n".join(str(t) for t in (targets or []) if t))
+                tmp_targets = Path(tf.name)
+            cmd = [str(ENGINE_EXE), "--clean", "--yes", "--boot-remediate", "--targets-file", str(tmp_targets)]
+            if trigger_reboot:
+                cmd.append("--reboot")
+            si, flags = hidden_startupinfo()
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                startupinfo=si, creationflags=flags, timeout=180,
+            )
+            ok = (proc.returncode == 0)
+            msg = "Восстановление загрузчика и отложенное удаление драйверов настроены."
+            if trigger_reboot and ok:
+                msg = "Восстановление настроено. Перезагрузка Windows инициирована (5 сек)..."
+            return {"ok": ok, "message": msg if ok else "Не удалось выполнить лечение загрузки."}
+        except Exception:
+            return {"ok": False, "error": "Ошибка при настройке лечения с перезагрузкой."}
+        finally:
+            if tmp_targets and tmp_targets.exists():
+                try:
+                    tmp_targets.unlink()
+                except Exception:
+                    pass
+
     def update_databases(self) -> dict:
         if not ENGINE_EXE.exists():
             return {"ok": False, "error": "Не найден модуль antirat.exe."}
@@ -632,36 +1146,42 @@ class AntiRatBackend:
                 try:
                     with httpx.Client(timeout=10.0) as client:
                         yr = client.get(f"{cloud_url}/api/v1/intel/custom.yar")
-                        if yr.status_code == 200 and len(yr.text.strip()) > 16:
-                            yara.compile(source=yr.text)
-                            (RULES_DIR / "Cloud_Community_RATs.yar").write_text(yr.text, encoding="utf-8")
+                        remote_yar = yr.text.replace("\r\n", "\n").strip()
+                        if yr.status_code == 200 and len(remote_yar) > 16:
+                            yara.compile(source=remote_yar)
+                            (RULES_DIR / "Cloud_Community_RATs.yar").write_text(remote_yar + "\n", encoding="utf-8")
                             cloud_synced = True
 
                         cr = client.get(f"{cloud_url}/api/v1/intel/custom_c2.txt")
                         if cr.status_code == 200 and cr.text.strip():
-                            valid_ips = []
-                            for ln in cr.text.splitlines():
-                                tok = ln.strip().split(":")[0].strip()
-                                if not tok or tok.startswith("#"):
-                                    continue
-                                try:
-                                    ip_o = ipaddress.ip_address(tok)
-                                    if not (ip_o.is_private or ip_o.is_loopback or ip_o.is_unspecified):
-                                        valid_ips.append(str(ip_o))
-                                except ValueError:
-                                    continue
+                            valid_ips = self._parse_valid_c2_ips(cr.text)
                             if valid_ips:
                                 c2_path = RULES_DIR / "c2_ips.txt"
-                                existing = set()
-                                if c2_path.exists():
-                                    for ln in c2_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                                        s = ln.strip().split()[0] if ln.strip() else ""
-                                        if s and s[0].isdigit():
-                                            existing.add(s)
+                                existing = self._read_local_c2_ips()
                                 new_ips = [ip for ip in valid_ips if ip not in existing]
                                 if new_ips:
                                     with open(c2_path, "a", encoding="utf-8") as cf:
                                         cf.write("\n" + "\n".join(new_ips) + "\n")
+                                cloud_synced = True
+
+                        dr = client.get(f"{cloud_url}/api/v1/intel/custom_c2_domains.txt")
+                        if dr.status_code == 200 and dr.text.strip():
+                            dom_path = RULES_DIR / "c2_domains.txt"
+                            existing_d = set()
+                            if dom_path.exists():
+                                existing_d = {
+                                    ln.strip().lower()
+                                    for ln in dom_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                                    if ln.strip() and not ln.strip().startswith("#")
+                                }
+                            new_d = [
+                                ln.strip().lower()
+                                for ln in dr.text.splitlines()
+                                if ln.strip() and "." in ln and ln.strip().lower() not in existing_d
+                            ]
+                            if new_d:
+                                with open(dom_path, "a", encoding="utf-8") as df:
+                                    df.write("\n" + "\n".join(new_d) + "\n")
                                 cloud_synced = True
                 except Exception:
                     pass
@@ -732,16 +1252,36 @@ class AntiRatBackend:
             if excl_path:
                 cmd.extend(["--exclusions-file", str(excl_path)])
 
-            subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 startupinfo=si,
                 creationflags=flags,
-                timeout=180,
             )
+            deadline = time.monotonic() + 480.0
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    if time.monotonic() > deadline:
+                        proc.kill()
+                        raise TimeoutError("Превышено время ожидания сканирования (480 сек)")
+                    st_line = line.strip()
+                    if st_line.startswith("[PROGRESS] ") and self._window is not None:
+                        msg_txt = st_line[11:].strip()
+                        pct = 20
+                        m_step = re.match(r"^(\d+)/(\d+)\s+", msg_txt)
+                        if m_step:
+                            cur_s, tot_s = int(m_step.group(1)), max(1, int(m_step.group(2)))
+                            pct = min(96, int((cur_s / tot_s) * 95))
+                        try:
+                            self._window.evaluate_js(f"if(window.updateScanProgress) updateScanProgress({json.dumps(msg_txt)}, {pct});")
+                        except Exception:
+                            pass
+            rem_t = max(1.0, deadline - time.monotonic())
+            proc.wait(timeout=rem_t)
 
             data = {}
             if rep_path.exists():
@@ -755,6 +1295,7 @@ class AntiRatBackend:
                 findings.append(
                     {
                         "id": idx,
+                        "category": cat_key,
                         "severity": item.get("severity", "HIGH"),
                         "title": HUMAN_CATEGORY_MAP.get(cat_key, "Обнаружена угроза RAT"),
                         "family": humanize_family_name(item.get("family", "")),
@@ -819,7 +1360,7 @@ class AntiRatBackend:
                 errors="replace",
                 startupinfo=si,
                 creationflags=flags,
-                timeout=180,
+                timeout=360,
             )
 
             rem = []
@@ -849,7 +1390,7 @@ class AntiRatBackend:
         try:
             chosen_path: str | None = None
             if os.name == "nt":
-                hwnd = _resolve_window_hwnd(self._window, "AntiRAT v1.0")
+                hwnd = _resolve_window_hwnd(self._window, "AntiRAT v1.1")
                 chosen_path = open_native_file_dialog(hwnd)
             else:
                 dlg_type = getattr(getattr(webview, "FileDialog", None), "OPEN", 10)
@@ -1125,7 +1666,7 @@ def build_html_ui() -> str:
 <meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AntiRAT v1.0</title>
+<title>AntiRAT v1.1</title>
 <style>
   :root {
     color-scheme: dark;
@@ -1841,6 +2382,47 @@ def build_html_ui() -> str:
     transform: translateX(18px);
   }
 
+  .update-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    background-color: var(--surface);
+    border: 1px solid var(--accent);
+    border-radius: 10px;
+    padding: 11px 15px;
+    margin-bottom: 16px;
+    font-size: 13.5px;
+  }
+
+  .update-banner.visible {
+    display: flex;
+  }
+
+  .update-banner-text {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex: 1;
+    min-width: 220px;
+    color: var(--text);
+  }
+
+  .update-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background-color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .update-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
   @media (max-width: 680px) {
     header {
       justify-content: center;
@@ -1870,7 +2452,7 @@ def build_html_ui() -> str:
   <div class="brand">
     """ + logo_img_tag + r"""
     <div class="brand-wordmark">
-      <span class="brand-anti">ANTI</span><span class="brand-rat">RAT</span><span class="brand-ver">v1.0</span>
+      <span class="brand-anti">ANTI</span><span class="brand-rat">RAT</span><span class="brand-ver">v1.1</span>
     </div>
   </div>
 
@@ -1886,6 +2468,18 @@ def build_html_ui() -> str:
 
 <div class="scroll-area">
   <main class="content-inner">
+    <div id="intelUpdateBanner" class="update-banner">
+      <div class="update-banner-text">
+        <span class="update-dot"></span>
+        <span id="intelUpdateText">Доступно обновление кастомных правил и базы угроз.</span>
+      </div>
+      <div class="update-banner-actions">
+        <button id="appUpdateBtn" class="btn btn-sm" style="display: none;">Скачать релиз</button>
+        <button id="intelUpdateNowBtn" class="btn btn-primary btn-sm">Обновить сейчас</button>
+        <button id="intelUpdateDismissBtn" class="btn btn-sm" title="Скрыть">Скрыть</button>
+      </div>
+    </div>
+
     <section id="view-scan" class="view active">
       <div id="cleanNotice" class="notice"></div>
 
@@ -1896,7 +2490,10 @@ def build_html_ui() -> str:
           Проверяет ОЗУ процессов, скрытые рабочие столы HVNC, системные мьютексы, сетевые соединения и автозагрузку на наличие RAT.
         </div>
 
-        <button id="startScanBtn" class="btn btn-primary">Начать проверку</button>
+        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+          <button id="startScanBtn" class="btn btn-primary">Начать проверку</button>
+          <button id="exportReportBtn" class="btn" style="display: none;">Экспорт отчёта</button>
+        </div>
 
         <div id="scanProgress" class="progress-wrap">
           <div class="progress-bar"><div class="progress-bar-fill"></div></div>
@@ -1906,7 +2503,10 @@ def build_html_ui() -> str:
       <div id="findingsWrap" style="display: none;">
         <div class="list-header">
           <div id="findingsCountLabel" class="list-title">Обнаруженные угрозы</div>
-          <button id="remediateBtn" class="btn btn-danger btn-sm">Обезвредить выбранные</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="bootRemediateBtn" class="btn btn-danger btn-sm" style="display: none;">Лечить с перезагрузкой</button>
+            <button id="remediateBtn" class="btn btn-danger btn-sm">Обезвредить выбранные</button>
+          </div>
         </div>
         <div id="findingsList"></div>
       </div>
@@ -2036,6 +2636,17 @@ def build_html_ui() -> str:
 
         <div class="setting-row">
           <div class="setting-text">
+            <div class="setting-title">Фоновый Watchdog в трее</div>
+            <div class="setting-desc">Сворачивать в трей и выполнять тихую проверку каждые 15 минут с уведомлением</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="optWatchdog">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div class="setting-text">
             <div class="setting-title">Анонимная статистика запусков</div>
             <div class="setting-desc">Разрешить учёт в общем количестве пользователей (никакие данные с компьютера не собираются)</div>
           </div>
@@ -2051,6 +2662,8 @@ def build_html_ui() -> str:
 
 <script>
   let currentFindings = [];
+  let lastElapsedSec = 0;
+  let pendingAppReleaseUrl = '';
   let appIsAdmin = false;
   let currentSettings = {
     scan_memory: true,
@@ -2058,6 +2671,7 @@ def build_html_ui() -> str:
     dump_memory: false,
     theme: 'dark',
     anon_telemetry: true,
+    watchdog_enabled: false,
     exclusions: []
   };
 
@@ -2102,6 +2716,7 @@ def build_html_ui() -> str:
     document.getElementById('optDeepScan').checked = !!currentSettings.deep_scan;
     document.getElementById('optDumpMem').checked = !!currentSettings.dump_memory;
     document.getElementById('optAnonTelemetry').checked = currentSettings.anon_telemetry !== false;
+    document.getElementById('optWatchdog').checked = !!currentSettings.watchdog_enabled;
     document.getElementById('optTheme').value = currentSettings.theme === 'light' ? 'light' : 'dark';
     applyTheme(currentSettings.theme);
     renderExclusions();
@@ -2133,9 +2748,38 @@ def build_html_ui() -> str:
     currentSettings.deep_scan = document.getElementById('optDeepScan').checked;
     currentSettings.dump_memory = document.getElementById('optDumpMem').checked;
     currentSettings.anon_telemetry = document.getElementById('optAnonTelemetry').checked;
+    currentSettings.watchdog_enabled = document.getElementById('optWatchdog').checked;
     currentSettings.theme = document.getElementById('optTheme').value;
     applyTheme(currentSettings.theme);
     await window.pywebview.api.save_settings(currentSettings);
+  }
+
+  async function checkIntelUpdates() {
+    try {
+      const upd = await window.pywebview.api.check_intel_updates();
+      const banner = document.getElementById('intelUpdateBanner');
+      const txt = document.getElementById('intelUpdateText');
+      const appBtn = document.getElementById('appUpdateBtn');
+      const nowBtn = document.getElementById('intelUpdateNowBtn');
+      if (upd && upd.has_updates) {
+        const parts = [];
+        if (upd.app_update) {
+          parts.push(`новая версия ${upd.app_update.version}`);
+          pendingAppReleaseUrl = upd.app_update.url || '';
+          appBtn.style.display = pendingAppReleaseUrl ? 'inline-flex' : 'none';
+        } else {
+          pendingAppReleaseUrl = '';
+          appBtn.style.display = 'none';
+        }
+        if (upd.yar_update) parts.push('кастомные правила YARA');
+        if (upd.c2_new_count > 0) parts.push(`+${upd.c2_new_count} C2 IP`);
+        nowBtn.style.display = (upd.yar_update || upd.c2_new_count > 0) ? 'inline-flex' : 'none';
+        txt.textContent = `Доступно обновление (${parts.join(', ')}).`;
+        banner.classList.add('visible');
+      } else {
+        banner.classList.remove('visible');
+      }
+    } catch (e) {}
   }
 
   async function initApp() {
@@ -2154,6 +2798,7 @@ def build_html_ui() -> str:
     renderDbInfo(st.db_info);
     renderDieStatus(!!st.die_installed);
     window.pywebview.api.ping_anonymous_counter();
+    checkIntelUpdates();
   }
 
   async function startScan() {
@@ -2168,15 +2813,18 @@ def build_html_ui() -> str:
     notice.classList.remove('visible');
     btn.disabled = true;
     prog.classList.add('visible');
+    const barFill = prog.querySelector('.progress-bar-fill');
+    if (barFill) { barFill.style.animation = 'none'; barFill.style.width = '10%'; }
     wrap.style.display = 'none';
     icon.className = 'status-circle';
     icon.innerHTML = '&#8987;';
     title.textContent = 'Идёт сканирование...';
-    sub.textContent = 'Проверяются память процессов, системные мьютексы, сетевые сокеты и точки закрепления.';
+    sub.textContent = 'Подготовка модулей анализа и YARA-правил...';
 
     const res = await window.pywebview.api.run_scan();
     btn.disabled = false;
     prog.classList.remove('visible');
+    if (barFill) { barFill.style.animation = ''; barFill.style.width = ''; }
     btn.textContent = 'Проверить повторно';
 
     if (!res.ok) {
@@ -2188,6 +2836,8 @@ def build_html_ui() -> str:
     }
 
     currentFindings = res.findings || [];
+    lastElapsedSec = Number(res.elapsed_sec || 0);
+    document.getElementById('exportReportBtn').style.display = 'inline-flex';
     if (currentFindings.length === 0) {
       icon.className = 'status-circle safe';
       icon.innerHTML = '&#10003;';
@@ -2204,22 +2854,36 @@ def build_html_ui() -> str:
     }
   }
 
+  window.updateScanProgress = function(text, pct) {
+    const sub = document.getElementById('scanSub');
+    const barFill = document.querySelector('#scanProgress .progress-bar-fill');
+    if (sub && text) sub.textContent = text;
+    if (barFill && typeof pct === 'number') barFill.style.width = Math.max(8, Math.min(98, pct)) + '%';
+  };
+
   function renderFindings() {
     const list = document.getElementById('findingsList');
     document.getElementById('findingsCountLabel').textContent = `Найденные объекты (${currentFindings.length})`;
-    list.innerHTML = currentFindings.map((f, idx) => `
+    const hasBootkit = currentFindings.some(f => f.category === 'bootkit_integrity');
+    const bootBtn = document.getElementById('bootRemediateBtn');
+    if (bootBtn) bootBtn.style.display = hasBootkit ? 'inline-flex' : 'none';
+    list.innerHTML = currentFindings.map((f, idx) => {
+      const canBlockC2 = f.category === 'rat_network_c2';
+      return `
       <label class="threat-item">
         <input type="checkbox" class="threat-cb" data-idx="${idx}" checked>
         <div class="threat-body">
           <div class="threat-top">
             <span class="threat-title">${esc(f.title)}</span>
             ${f.family ? `<span class="badge badge-danger">${esc(f.family)}</span>` : ''}
+            ${canBlockC2 ? `<button type="button" class="btn btn-sm block-c2-btn" data-c2="${esc(f.target)}">Заблокировать C2</button>` : ''}
+            <button type="button" class="btn btn-sm add-excl-btn" data-target="${esc(f.target)}">В исключения</button>
           </div>
           <div class="threat-path">${esc(f.target)}</div>
           <div class="threat-reason">${esc(f.reason)}</div>
         </div>
-      </label>
-    `).join('');
+      </label>`;
+    }).join('');
   }
 
   async function cleanSelected() {
@@ -2239,7 +2903,8 @@ def build_html_ui() -> str:
 
     const notice = document.getElementById('cleanNotice');
     if (res.ok) {
-      showNotice(notice, `Обезврежено объектов: ${res.remediated_count} из ${res.total_actions}. Файлы перенесены в карантин.`);
+      showNotice(notice, `Обезврежено объектов: ${res.remediated_count} из ${res.total_actions}. Повторная проверка через 3 сек (контроль watchdog)...`);
+      await new Promise(r => setTimeout(r, 3000));
       await startScan();
     } else {
       showNotice(notice, res.error || 'Не удалось выполнить очистку.', true);
@@ -2280,6 +2945,7 @@ def build_html_ui() -> str:
       <div class="verdict-banner ${bannerClass}">
         <span>${bannerText}</span>
         <div class="q-actions">
+          ${(res.c2_list && res.c2_list.length) ? `<button id="blockFileC2Btn" class="btn btn-danger btn-sm">Заблокировать C2</button>` : ''}
           <button id="copyFileReportBtn" class="btn btn-sm">Копировать сводку</button>
           <button id="sendFileSampleBtn" class="btn btn-sm">Отправить в облако на анализ</button>
         </div>
@@ -2300,7 +2966,7 @@ def build_html_ui() -> str:
     if (copyBtn) {
       copyBtn.addEventListener('click', async () => {
         const lines = [
-          `AntiRAT v1.0 — Отчёт анализа файла`,
+          `AntiRAT v1.1 — Отчёт анализа файла`,
           `Файл: ${res.inner_file ? res.file_name + ' -> ' + res.inner_file : res.file_name} (${res.size_mb} МБ)`,
           `SHA-256: ${res.sha256}`,
           `Вердикт: ${bannerText}`,
@@ -2314,6 +2980,23 @@ def build_html_ui() -> str:
           copyBtn.textContent = 'Скопировано';
           setTimeout(() => { copyBtn.textContent = 'Копировать сводку'; }, 1600);
         }
+      });
+    }
+
+    const blockC2Btn = document.getElementById('blockFileC2Btn');
+    if (blockC2Btn && res.c2_list && res.c2_list.length) {
+      blockC2Btn.addEventListener('click', async () => {
+        blockC2Btn.disabled = true;
+        const msgs = [];
+        let anyOk = false;
+        for (const ep of res.c2_list.slice(0, 4)) {
+          const br = await window.pywebview.api.block_c2_endpoint(ep);
+          if (br.ok) anyOk = true;
+          msgs.push(br.message || br.error || ep);
+        }
+        blockC2Btn.textContent = anyOk ? 'Заблокировано' : 'Заблокировать C2';
+        if (!anyOk) blockC2Btn.disabled = false;
+        showNotice(notice, msgs.join(' | '), !anyOk);
       });
     }
 
@@ -2444,6 +3127,20 @@ def build_html_ui() -> str:
 
   document.getElementById('startScanBtn').addEventListener('click', startScan);
   document.getElementById('remediateBtn').addEventListener('click', cleanSelected);
+  document.getElementById('bootRemediateBtn').addEventListener('click', async () => {
+    const checked = Array.from(document.querySelectorAll('.threat-cb:checked'))
+      .map(cb => currentFindings[Number(cb.dataset.idx)]?.target)
+      .filter(Boolean);
+    if (checked.length === 0) return;
+    if (!confirm('Подготовить отложенное удаление драйверов/исправление загрузчика и перезагрузить ПК?')) return;
+    const btn = document.getElementById('bootRemediateBtn');
+    btn.disabled = true;
+    btn.textContent = 'Настройка...';
+    const res = await window.pywebview.api.remediate_bootkit_with_reboot(checked, true);
+    btn.disabled = false;
+    btn.textContent = 'Лечить с перезагрузкой';
+    showNotice(document.getElementById('cleanNotice'), res.message || res.error || 'Готово.', !res.ok);
+  });
   document.getElementById('pickFileBtn').addEventListener('click', pickFile);
   document.getElementById('refreshQuarBtn').addEventListener('click', loadQuarantine);
   document.getElementById('clearQuarBtn').addEventListener('click', async () => {
@@ -2475,8 +3172,52 @@ def build_html_ui() -> str:
     }
   });
 
-  ['optScanMem', 'optDeepScan', 'optDumpMem', 'optAnonTelemetry', 'optTheme'].forEach(id => {
+  ['optScanMem', 'optDeepScan', 'optDumpMem', 'optAnonTelemetry', 'optWatchdog', 'optTheme'].forEach(id => {
     document.getElementById(id).addEventListener('change', pushSettingsChange);
+  });
+
+  document.getElementById('exportReportBtn').addEventListener('click', async () => {
+    const notice = document.getElementById('cleanNotice');
+    const res = await window.pywebview.api.export_scan_report(currentFindings, lastElapsedSec);
+    if (res && !res.cancelled) {
+      showNotice(notice, res.message || res.error || 'Готово.', !res.ok);
+    }
+  });
+
+  document.getElementById('findingsList').addEventListener('click', async (ev) => {
+    const exclBtn = ev.target.closest('.add-excl-btn');
+    if (exclBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rawTarget = exclBtn.dataset.target || '';
+      exclBtn.disabled = true;
+      const er = await window.pywebview.api.add_exclusion_path(rawTarget);
+      if (er && er.ok) {
+        exclBtn.textContent = 'В исключениях';
+        renderSettingsState(er.settings);
+        showNotice(document.getElementById('cleanNotice'), `Добавлено в исключения: ${er.added}`);
+      } else {
+        exclBtn.disabled = false;
+      }
+      return;
+    }
+    const bBtn = ev.target.closest('.block-c2-btn');
+    if (!bBtn) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const rawTarget = bBtn.dataset.c2 || '';
+    const ep = rawTarget.includes('->') ? rawTarget.split('->').pop().trim() : rawTarget.replace(/^DNS Cache:\s*/i, '').trim();
+    bBtn.disabled = true;
+    const br = await window.pywebview.api.block_c2_endpoint(ep);
+    bBtn.textContent = br.ok ? 'Заблокировано' : 'Заблокировать C2';
+    if (!br.ok) bBtn.disabled = false;
+    showNotice(document.getElementById('cleanNotice'), br.message || br.error || 'Готово.', !br.ok);
+  });
+
+  document.getElementById('appUpdateBtn').addEventListener('click', async () => {
+    if (pendingAppReleaseUrl) {
+      await window.pywebview.api.open_release_url(pendingAppReleaseUrl);
+    }
   });
 
   document.getElementById('installDieBtn').addEventListener('click', async () => {
@@ -2553,7 +3294,30 @@ def build_html_ui() -> str:
     btn.disabled = false;
     btn.textContent = 'Обновить базы';
     if (res.db_info) renderDbInfo(res.db_info);
+    if (res.ok) document.getElementById('intelUpdateBanner').classList.remove('visible');
     showNotice(notice, res.message || res.error || 'Готово.', !res.ok);
+  });
+
+  document.getElementById('intelUpdateNowBtn').addEventListener('click', async () => {
+    const btn = document.getElementById('intelUpdateNowBtn');
+    const banner = document.getElementById('intelUpdateBanner');
+    const txt = document.getElementById('intelUpdateText');
+    btn.disabled = true;
+    btn.textContent = 'Обновление...';
+    const res = await window.pywebview.api.update_databases();
+    btn.disabled = false;
+    btn.textContent = 'Обновить сейчас';
+    if (res.db_info) renderDbInfo(res.db_info);
+    if (res.ok) {
+      banner.classList.remove('visible');
+      showNotice(document.getElementById('cleanNotice'), res.message || 'Базы успешно обновлены.');
+    } else {
+      txt.textContent = res.error || res.message || 'Не удалось обновить базы.';
+    }
+  });
+
+  document.getElementById('intelUpdateDismissBtn').addEventListener('click', () => {
+    document.getElementById('intelUpdateBanner').classList.remove('visible');
   });
 
   window.addEventListener('pywebviewready', initApp);
@@ -2567,7 +3331,18 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AntiRAT WebView2 Desktop Interface")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--setup-tools", action="store_true")
+    parser.add_argument("--no-uac", action="store_true")
     args = parser.parse_args()
+
+    if os.name == "nt" and not args.smoke_test and not args.setup_tools and not args.no_uac and not is_admin():
+        try:
+            exe_target = str(Path(sys.executable).resolve())
+            params = "--no-uac" if getattr(sys, "frozen", False) else f'"{Path(__file__).resolve()}" --no-uac'
+            rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe_target, params, None, 1)
+            if rc > 32:
+                return 0
+        except Exception:
+            pass
 
     backend = AntiRatBackend()
     if args.setup_tools:
@@ -2581,7 +3356,7 @@ def main() -> int:
         print(json.dumps({"state": state, "quarantine_items": len(q.get("items", []))}, ensure_ascii=False))
         return 0 if state["engine_ready"] else 1
 
-    win_title = "AntiRAT v1.0"
+    win_title = "AntiRAT v1.1"
     window = webview.create_window(
         title=win_title,
         html=build_html_ui(),
@@ -2601,7 +3376,15 @@ def main() -> int:
             daemon=True,
         ).start()
 
+    def on_closing():
+        if backend.settings.get("watchdog_enabled", False) and not backend._tray_ctrl.force_exit:
+            window.hide()
+            return False
+        backend._tray_ctrl.stop()
+        return True
+
     window.events.shown += on_shown
+    window.events.closing += on_closing
     icon_arg = str(ICON_ICO.resolve()) if ICON_ICO.exists() else None
     webview.start(gui="edgechromium", debug=False, icon=icon_arg)
     return 0

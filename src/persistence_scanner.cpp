@@ -74,6 +74,7 @@ std::vector<Finding> PersistenceScanner::RunAll(bool deep_drop_scan) const {
     ScanScheduledTasksXml(out);
     ScanStartupFolders(out);
     ScanRemovableUsbWorms(out);
+    ScanNetshPrintLsaMonitors(out);
     ScanHostsFile(out);
     if (deep_drop_scan) {
         ScanDropDirectoriesYara(out);
@@ -194,8 +195,33 @@ void PersistenceScanner::ScanRegistryAutoruns(std::vector<Finding>& out) const {
 
 void PersistenceScanner::ScanWinlogonAndIFEO(std::vector<Finding>& out) const {
     const wchar_t* wlSubkey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
-    HKEY hWl = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, wlSubkey, 0, KEY_READ, &hWl) == ERROR_SUCCESS) {
+    auto extractExtraShellExe = [&](const std::wstring& rawVal) -> std::wstring {
+        size_t start = 0;
+        while (start < rawVal.size()) {
+            size_t comma = rawVal.find(L',', start);
+            std::wstring seg = (comma == std::wstring::npos) ? rawVal.substr(start) : rawVal.substr(start, comma - start);
+            std::wstring candidate = ExtractExecutableFromCommandW(seg);
+            if (!candidate.empty() && std::filesystem::exists(candidate) && !IsVerifiedSystemBinary(candidate)) {
+                return candidate;
+            }
+            if (comma == std::wstring::npos) break;
+            start = comma + 1;
+        }
+        return {};
+    };
+
+    const struct {
+        HKEY root;
+        const wchar_t* name;
+    } wlHives[] = {
+        {HKEY_LOCAL_MACHINE, L"HKLM"},
+        {HKEY_CURRENT_USER,  L"HKCU"}
+    };
+
+    for (const auto& hv : wlHives) {
+        HKEY hWl = nullptr;
+        if (RegOpenKeyExW(hv.root, wlSubkey, 0, KEY_READ | KEY_WOW64_64KEY, &hWl) != ERROR_SUCCESS) continue;
+
         wchar_t buf[2048]{};
         DWORD sz = sizeof(buf) - sizeof(wchar_t), vtype = 0;
         if (RegQueryValueExW(hWl, L"Shell", nullptr, &vtype, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS &&
@@ -206,12 +232,16 @@ void PersistenceScanner::ScanWinlogonAndIFEO(std::vector<Finding>& out) const {
                 f.category = Category::REGISTRY_PERSIST;
                 f.severity = Severity::CRITICAL;
                 f.family = "RAT.Winlogon.ShellHijack";
-                f.target = "HKLM\\" + WideToUtf8(wlSubkey) + "\\Shell";
+                f.target = WideToUtf8(hv.name) + "\\" + WideToUtf8(wlSubkey) + "\\Shell";
                 f.reason = "Подмена системной оболочки Winlogon Shell: " + WideToUtf8(buf);
-                f.reg_hive = L"HKLM";
+                f.reg_hive = hv.name;
                 f.reg_subkey = wlSubkey;
                 f.reg_value = L"Shell";
-                f.reg_restore_default = L"explorer.exe";
+                f.reg_restore_default = (hv.root == HKEY_LOCAL_MACHINE) ? L"explorer.exe" : L"";
+                std::wstring extra = extractExtraShellExe(buf);
+                if (!extra.empty()) {
+                    f.file_path = extra;
+                }
                 out.push_back(std::move(f));
             }
         }
@@ -227,22 +257,86 @@ void PersistenceScanner::ScanWinlogonAndIFEO(std::vector<Finding>& out) const {
                 f.category = Category::REGISTRY_PERSIST;
                 f.severity = Severity::CRITICAL;
                 f.family = "RAT.Winlogon.UserinitHijack";
-                f.target = "HKLM\\" + WideToUtf8(wlSubkey) + "\\Userinit";
+                f.target = WideToUtf8(hv.name) + "\\" + WideToUtf8(wlSubkey) + "\\Userinit";
                 f.reason = "Внедрение сторонней команды в Winlogon Userinit: " + WideToUtf8(ubuf);
-                f.reg_hive = L"HKLM";
+                f.reg_hive = hv.name;
                 f.reg_subkey = wlSubkey;
                 f.reg_value = L"Userinit";
-                f.reg_restore_default = L"C:\\Windows\\system32\\userinit.exe,";
-                std::wstring rawU(ubuf);
-                size_t commaPos = rawU.find(L',');
-                if (commaPos != std::wstring::npos && commaPos + 1 < rawU.size()) {
-                    std::wstring extraExe = ExtractExecutableFromCommandW(rawU.substr(commaPos + 1));
-                    if (!extraExe.empty() && std::filesystem::exists(extraExe) && !IsVerifiedSystemBinary(extraExe)) {
-                        f.file_path = extraExe;
-                    }
+                f.reg_restore_default = (hv.root == HKEY_LOCAL_MACHINE) ? L"C:\\Windows\\system32\\userinit.exe," : L"";
+                std::wstring extra = extractExtraShellExe(ubuf);
+                if (!extra.empty()) {
+                    f.file_path = extra;
                 }
                 out.push_back(std::move(f));
             }
+        }
+
+        for (const wchar_t* extraVal : {L"Taskman", L"AppSetup", L"GinaDLL", L"System"}) {
+            wchar_t ebuf[2048]{};
+            DWORD esz = sizeof(ebuf) - sizeof(wchar_t), etype = 0;
+            if (RegQueryValueExW(hWl, extraVal, nullptr, &etype, reinterpret_cast<LPBYTE>(ebuf), &esz) == ERROR_SUCCESS &&
+                (etype == REG_SZ || etype == REG_EXPAND_SZ)) {
+                std::wstring ev = ToLowerW(ebuf);
+                while (!ev.empty() && ev.back() == L' ') ev.pop_back();
+                if (ev.empty()) continue;
+                if (std::wstring(extraVal) == L"System" && (ev == L"lsass.exe" || ev == L"c:\\windows\\system32\\lsass.exe")) continue;
+                std::wstring cand = ExtractExecutableFromCommandW(ebuf);
+                if (cand.empty() || !IsVerifiedSystemBinary(cand)) {
+                    Finding f;
+                    f.category = Category::REGISTRY_PERSIST;
+                    f.severity = Severity::CRITICAL;
+                    f.family = "RAT.Winlogon." + WideToUtf8(extraVal) + "Hijack";
+                    f.target = WideToUtf8(hv.name) + "\\" + WideToUtf8(wlSubkey) + "\\" + WideToUtf8(extraVal);
+                    f.reason = "Обнаружен нестандартный модуль автозапуска Winlogon\\" + WideToUtf8(extraVal) + ": " + WideToUtf8(ebuf);
+                    f.reg_hive = hv.name;
+                    f.reg_subkey = wlSubkey;
+                    f.reg_value = extraVal;
+                    f.reg_restore_default = (std::wstring(extraVal) == L"System" && hv.root == HKEY_LOCAL_MACHINE) ? L"lsass.exe" : L"";
+                    if (!cand.empty() && std::filesystem::exists(cand) && !IsVerifiedSystemBinary(cand)) {
+                        f.file_path = cand;
+                    }
+                    out.push_back(std::move(f));
+                }
+            }
+        }
+
+        HKEY hNotify = nullptr;
+        if (RegOpenKeyExW(hWl, L"Notify", 0, KEY_READ | KEY_WOW64_64KEY, &hNotify) == ERROR_SUCCESS) {
+            wchar_t subName[256]{};
+            for (DWORD ni = 0;; ++ni) {
+                DWORD nlen = 256;
+                if (RegEnumKeyExW(hNotify, ni, subName, &nlen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+                HKEY hItem = nullptr;
+                if (RegOpenKeyExW(hNotify, subName, 0, KEY_READ | KEY_WOW64_64KEY, &hItem) == ERROR_SUCCESS) {
+                    wchar_t dllBuf[1024]{};
+                    DWORD dsz = sizeof(dllBuf) - sizeof(wchar_t), dtp = 0;
+                    if (RegQueryValueExW(hItem, L"DllName", nullptr, &dtp, reinterpret_cast<LPBYTE>(dllBuf), &dsz) == ERROR_SUCCESS &&
+                        (dtp == REG_SZ || dtp == REG_EXPAND_SZ)) {
+                        std::wstring dllPath = ExpandEnvW(dllBuf);
+                        if (!dllPath.empty() && dllPath.find(L'\\') == std::wstring::npos) {
+                            wchar_t sysDir[MAX_PATH]{};
+                            if (GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
+                                dllPath = (std::filesystem::path(sysDir) / dllPath).wstring();
+                            }
+                        }
+                        if (!dllPath.empty() && std::filesystem::exists(dllPath) && !IsVerifiedSystemBinary(dllPath)) {
+                            Finding f;
+                            f.category = Category::REGISTRY_PERSIST;
+                            f.severity = Severity::CRITICAL;
+                            f.family = "RAT.Winlogon.NotifyDll";
+                            f.target = WideToUtf8(hv.name) + "\\" + WideToUtf8(wlSubkey) + "\\Notify\\" + WideToUtf8(subName);
+                            f.reason = "Неподписанная DLL в Winlogon\\Notify: " + WideToUtf8(dllPath);
+                            f.reg_hive = hv.name;
+                            f.reg_subkey = std::wstring(wlSubkey) + L"\\Notify\\" + subName;
+                            f.reg_delete_entire_key = true;
+                            f.file_path = dllPath;
+                            out.push_back(std::move(f));
+                        }
+                    }
+                    RegCloseKey(hItem);
+                }
+            }
+            RegCloseKey(hNotify);
         }
         RegCloseKey(hWl);
     }
@@ -1059,20 +1153,122 @@ void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) cons
     static const std::set<std::wstring> scanExts = {
         L".exe", L".dll", L".scr", L".com", L".bin", L".dat"
     };
+    static const std::set<std::wstring> scriptDropExts = {
+        L".lnk", L".hta", L".vbs", L".vbe", L".js", L".jse", L".bat", L".cmd", L".ps1"
+    };
     static const std::set<std::wstring> safeSubdirSkip = {
         L"microsoft", L"google", L"packages", L"package cache", L"programs",
         L"nvidia", L"amd", L"intel", L"jetbrains", L"pip", L"npm",
         L"antirat", L"squirreltemp", L"temp", L"cache", L"crashdumps"
     };
 
+    auto inspectNtfsAds = [&](const std::filesystem::path& filePath) {
+        DWORD fAttr = GetFileAttributesW(filePath.c_str());
+        if (fAttr == INVALID_FILE_ATTRIBUTES || (fAttr & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+        WIN32_FIND_STREAM_DATA sdata{};
+        HANDLE hSt = FindFirstStreamW(filePath.c_str(), FindStreamInfoStandard, &sdata, 0);
+        if (hSt == INVALID_HANDLE_VALUE) return;
+        do {
+            std::wstring sname(sdata.cStreamName);
+            std::wstring sLow = ToLowerW(sname);
+            if (sLow == L"::$data" || sLow == L":zone.identifier:$data" ||
+                sLow == L":smartscreen:$data" || sLow == L":encryptable:$data" ||
+                sLow.find(L":com.dropbox") == 0) {
+                continue;
+            }
+            if (sdata.StreamSize.QuadPart < 64 || sdata.StreamSize.QuadPart > 16LL * 1024 * 1024) {
+                continue;
+            }
+            std::wstring fullStream = filePath.wstring() + sname;
+            std::ifstream sin(fullStream.c_str(), std::ios::binary);
+            if (!sin) continue;
+            size_t readSz = static_cast<size_t>(std::min<LONGLONG>(sdata.StreamSize.QuadPart, 4LL * 1024 * 1024));
+            std::vector<uint8_t> buf(readSz);
+            sin.read(reinterpret_cast<char*>(buf.data()), readSz);
+            size_t got = static_cast<size_t>(sin.gcount());
+            if (got < 64) continue;
+            bool isMz = (buf[0] == 'M' && buf[1] == 'Z');
+            auto hits = yara_.ScanBuffer(buf.data(), got, false);
+            if (isMz || !hits.empty()) {
+                Finding f;
+                f.category = Category::YARA_MATCH;
+                f.severity = Severity::CRITICAL;
+                f.family = hits.empty() ? "RAT.Persistence.NtfsAdsPayload" : hits[0].threat_name;
+                f.target = WideToUtf8(fullStream);
+                f.reason = isMz
+                    ? "В альтернативном потоке NTFS (ADS) скрыт исполняемый модуль PE"
+                    : "В альтернативном потоке NTFS (ADS) обнаружен код RAT (" + hits[0].rule_name + ")";
+                f.file_path = filePath.wstring();
+                out.push_back(std::move(f));
+            }
+        } while (FindNextStreamW(hSt, &sdata));
+        FindClose(hSt);
+    };
+
+    auto inspectScriptOrLnk = [&](const std::filesystem::path& filePath, const std::wstring& ext) {
+        std::error_code ec;
+        auto fsz = std::filesystem::file_size(filePath, ec);
+        if (ec || fsz < 16 || fsz > 2ULL * 1024 * 1024) return;
+        if (ext == L".lnk") {
+            std::wstring lnkCmd = ToLowerW(ParseLnkTargetStatic(filePath));
+            if (!lnkCmd.empty() &&
+                ((lnkCmd.find(L"powershell") != std::wstring::npos &&
+                  (lnkCmd.find(L"-enc") != std::wstring::npos ||
+                   lnkCmd.find(L"frombase64string") != std::wstring::npos ||
+                   lnkCmd.find(L"downloadstring") != std::wstring::npos ||
+                   lnkCmd.find(L"iex") != std::wstring::npos)) ||
+                 ((lnkCmd.find(L"mshta") != std::wstring::npos || lnkCmd.find(L"regsvr32") != std::wstring::npos) &&
+                  (lnkCmd.find(L"http://") != std::wstring::npos || lnkCmd.find(L"https://") != std::wstring::npos)))) {
+                Finding f;
+                f.category = Category::STARTUP_FILE;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.Stager.MaliciousLnk";
+                f.target = WideToUtf8(filePath.wstring());
+                f.reason = "Ярлык .LNK в пользовательской папке запускает скрытый загрузчик RAT: " + WideToUtf8(lnkCmd.substr(0, 180));
+                f.file_path = filePath.wstring();
+                out.push_back(std::move(f));
+                return;
+            }
+        }
+        std::ifstream fin(filePath, std::ios::binary);
+        if (!fin) return;
+        std::vector<uint8_t> buf(static_cast<size_t>(fsz));
+        fin.read(reinterpret_cast<char*>(buf.data()), buf.size());
+        auto hits = yara_.ScanBuffer(buf.data(), buf.size(), false);
+        if (!hits.empty()) {
+            Finding f;
+            f.category = Category::YARA_MATCH;
+            f.severity = hits[0].severity;
+            f.family = hits[0].threat_name;
+            f.target = WideToUtf8(filePath.wstring());
+            f.reason = "В скрипте/ярлыке обнаружен загрузчик RAT (" + hits[0].rule_name + ")";
+            f.file_path = filePath.wstring();
+            out.push_back(std::move(f));
+        }
+    };
+
     auto inspectCandidate = [&](const std::filesystem::path& filePath, bool exeOnly) {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(filePath, ec)) return;
         std::wstring ext = ToLowerW(filePath.extension().wstring());
+        if (!exeOnly && scriptDropExts.count(ext) > 0) {
+            std::wstring pLow = ToLowerW(filePath.parent_path().wstring());
+            if (pLow.find(L"\\downloads") != std::wstring::npos || pLow.find(L"\\desktop") != std::wstring::npos) {
+                inspectScriptOrLnk(filePath, ext);
+                inspectNtfsAds(filePath);
+            }
+            return;
+        }
         if (exeOnly) {
             if (ext != L".exe" && ext != L".scr") return;
         } else if (scanExts.count(ext) == 0) {
             return;
+        }
+        if (!exeOnly) {
+            std::wstring pLow = ToLowerW(filePath.parent_path().wstring());
+            if (pLow.find(L"\\downloads") != std::wstring::npos || pLow.find(L"\\desktop") != std::wstring::npos) {
+                inspectNtfsAds(filePath);
+            }
         }
 
         auto fsz = std::filesystem::file_size(filePath, ec);
@@ -1114,6 +1310,11 @@ void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) cons
         ExpandEnvW(L"%PUBLIC%"),
         ExpandEnvW(L"%LOCALAPPDATA%\\Discord"),
         ExpandEnvW(L"%APPDATA%\\Discord"),
+        ExpandEnvW(L"%LOCALAPPDATA%\\Microsoft\\Edge"),
+        ExpandEnvW(L"%LOCALAPPDATA%\\svchost"),
+        ExpandEnvW(L"%LOCALAPPDATA%\\Adobe\\Acrobat"),
+        std::filesystem::path(L"C:\\ProgramData\\Microsoft\\RuntimeBroker"),
+        std::filesystem::path(L"C:\\ProgramData"),
         ExpandEnvW(L"%USERPROFILE%\\Downloads"),
         ExpandEnvW(L"%USERPROFILE%\\Desktop")
     };
@@ -1155,6 +1356,118 @@ void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) cons
                 inspectCandidate(subEntry.path(), !isHiddenOrDiscord);
             }
         }
+    }
+}
+
+void PersistenceScanner::ScanNetshPrintLsaMonitors(std::vector<Finding>& out) const {
+    auto resolveSystemDll = [](const std::wstring& val) -> std::wstring {
+        std::wstring exp = ExpandEnvW(val);
+        if (exp.empty()) return {};
+        if (exp.find(L'\\') == std::wstring::npos) {
+            wchar_t sys[MAX_PATH]{};
+            if (GetSystemDirectoryW(sys, MAX_PATH) > 0) {
+                std::wstring cand = (std::filesystem::path(sys) / exp).wstring();
+                if (!std::filesystem::exists(cand) && ToLowerW(cand).find(L".dll") == std::wstring::npos) {
+                    cand += L".dll";
+                }
+                return cand;
+            }
+        }
+        return exp;
+    };
+
+    HKEY hNetsh = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\NetSh", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &hNetsh) == ERROR_SUCCESS) {
+        wchar_t valName[256]{};
+        wchar_t valData[1024]{};
+        for (DWORD idx = 0;; ++idx) {
+            DWORD nlen = 256, dlen = sizeof(valData) - sizeof(wchar_t), tp = 0;
+            if (RegEnumValueW(hNetsh, idx, valName, &nlen, nullptr, &tp, reinterpret_cast<LPBYTE>(valData), &dlen) != ERROR_SUCCESS) {
+                break;
+            }
+            if (tp != REG_SZ && tp != REG_EXPAND_SZ) continue;
+            std::wstring dllPath = resolveSystemDll(valData);
+            if (!dllPath.empty() && std::filesystem::exists(dllPath) && !IsVerifiedSystemBinary(dllPath)) {
+                Finding f;
+                f.category = Category::REGISTRY_PERSIST;
+                f.severity = Severity::HIGH;
+                f.family = "RAT.Persistence.NetshHelperDll";
+                f.target = "HKLM\\SOFTWARE\\Microsoft\\NetSh\\" + WideToUtf8(valName);
+                f.reason = "Неподписанная Netsh Helper DLL: " + WideToUtf8(dllPath);
+                f.reg_hive = L"HKLM";
+                f.reg_subkey = L"SOFTWARE\\Microsoft\\NetSh";
+                f.reg_value = valName;
+                f.file_path = dllPath;
+                out.push_back(std::move(f));
+            }
+        }
+        RegCloseKey(hNetsh);
+    }
+
+    HKEY hMon = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &hMon) == ERROR_SUCCESS) {
+        wchar_t subName[256]{};
+        for (DWORD idx = 0;; ++idx) {
+            DWORD nlen = 256;
+            if (RegEnumKeyExW(hMon, idx, subName, &nlen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY hItem = nullptr;
+            if (RegOpenKeyExW(hMon, subName, 0, KEY_READ | KEY_WOW64_64KEY, &hItem) == ERROR_SUCCESS) {
+                wchar_t drvBuf[1024]{};
+                DWORD dsz = sizeof(drvBuf) - sizeof(wchar_t), tp = 0;
+                if (RegQueryValueExW(hItem, L"Driver", nullptr, &tp, reinterpret_cast<LPBYTE>(drvBuf), &dsz) == ERROR_SUCCESS &&
+                    (tp == REG_SZ || tp == REG_EXPAND_SZ)) {
+                    std::wstring dllPath = resolveSystemDll(drvBuf);
+                    if (!dllPath.empty() && std::filesystem::exists(dllPath) && !IsVerifiedSystemBinary(dllPath)) {
+                        Finding f;
+                        f.category = Category::REGISTRY_PERSIST;
+                        f.severity = Severity::CRITICAL;
+                        f.family = "RAT.Persistence.PrintMonitorDll";
+                        f.target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors\\" + WideToUtf8(subName);
+                        f.reason = "Сторонняя неподписанная DLL в Print\\Monitors (выполняется от SYSTEM): " + WideToUtf8(dllPath);
+                        f.reg_hive = L"HKLM";
+                        f.reg_subkey = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors\\") + subName;
+                        f.reg_delete_entire_key = true;
+                        f.file_path = dllPath;
+                        out.push_back(std::move(f));
+                    }
+                }
+                RegCloseKey(hItem);
+            }
+        }
+        RegCloseKey(hMon);
+    }
+
+    HKEY hLsa = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Lsa", 0,
+                      KEY_READ | KEY_WOW64_64KEY, &hLsa) == ERROR_SUCCESS) {
+        for (const wchar_t* lsaVal : {L"Notification Packages", L"Security Packages"}) {
+            wchar_t mbuf[4096]{};
+            DWORD msz = sizeof(mbuf) - sizeof(wchar_t), tp = 0;
+            if (RegQueryValueExW(hLsa, lsaVal, nullptr, &tp, reinterpret_cast<LPBYTE>(mbuf), &msz) == ERROR_SUCCESS &&
+                tp == REG_MULTI_SZ) {
+                const wchar_t* p = mbuf;
+                while (*p) {
+                    std::wstring item(p);
+                    p += item.size() + 1;
+                    std::wstring low = ToLowerW(item);
+                    if (low == L"\"\"" || low.empty()) continue;
+                    std::wstring dllPath = resolveSystemDll(item);
+                    if (!dllPath.empty() && std::filesystem::exists(dllPath) && !IsVerifiedSystemBinary(dllPath)) {
+                        Finding f;
+                        f.category = Category::REGISTRY_PERSIST;
+                        f.severity = Severity::CRITICAL;
+                        f.family = "RAT.Persistence.LsaPackage";
+                        f.target = "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\" + WideToUtf8(lsaVal) + " (" + WideToUtf8(item) + ")";
+                        f.reason = "Неподписанный модуль в LSA Security/Notification Packages: " + WideToUtf8(dllPath);
+                        f.file_path = dllPath;
+                        out.push_back(std::move(f));
+                    }
+                }
+            }
+        }
+        RegCloseKey(hLsa);
     }
 }
 

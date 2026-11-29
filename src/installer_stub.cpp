@@ -158,7 +158,7 @@ void RegisterUninstallEntry(const std::filesystem::path& installDir, uint64_t to
     std::wstring iconFile = (installDir / L"antirat_gui.exe").wstring();
 
     setStr(L"DisplayName", L"AntiRAT");
-    setStr(L"DisplayVersion", L"1.0.0");
+    setStr(L"DisplayVersion", L"1.1.0");
     setStr(L"Publisher", L"AntiRAT Toolkit");
     setStr(L"InstallLocation", installDir.wstring());
     setStr(L"DisplayIcon", iconFile);
@@ -644,7 +644,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SelectObject(memDc, g_ui.hFontSub);
             SetTextColor(memDc, RGB(154, 160, 172));
             RECT rcSub{80, 49, 500, 72};
-            DrawTextW(memDc, L"Мастер установки v1.0 • Защита от троянов удалённого доступа", -1, &rcSub, DT_LEFT | DT_SINGLELINE);
+            DrawTextW(memDc, L"Мастер установки v1.1 • Защита от троянов удалённого доступа", -1, &rcSub, DT_LEFT | DT_SINGLELINE);
 
             SelectObject(memDc, g_ui.hFontBold);
             SetTextColor(memDc, RGB(230, 232, 236));
@@ -752,7 +752,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     HWND hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"Установка AntiRAT v1.0",
+        0, wc.lpszClassName, L"Установка AntiRAT v1.1",
         style, posX, posY, winW, winH,
         nullptr, nullptr, hInst, nullptr);
 

@@ -26,6 +26,7 @@ private:
     void ScanStartupFolders(std::vector<Finding>& out) const;
     void ScanRemovableUsbWorms(std::vector<Finding>& out) const;
     void ScanDropDirectoriesYara(std::vector<Finding>& out) const;
+    void ScanNetshPrintLsaMonitors(std::vector<Finding>& out) const;
     void ScanHostsFile(std::vector<Finding>& out) const;
 };
 

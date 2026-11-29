@@ -1152,6 +1152,7 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
     except Exception:
         pass
 
+    user_strings_with_off: list[tuple[int, str]] = []
     user_strings: list[str] = []
     try:
         us = dn.net.user_strings
@@ -1159,6 +1160,7 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
             offset = 1
             raw_us = us.get_data_at_offset(0, us.sizeof())
             while offset < len(raw_us):
+                cur_off = offset
                 b0 = raw_us[offset]
                 if b0 == 0:
                     offset += 1
@@ -1185,6 +1187,7 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
                     s_dec = raw_us[start : end - 1].decode("utf-16le", errors="ignore")
                     if s_dec:
                         user_strings.append(s_dec)
+                        user_strings_with_off.append((cur_off, s_dec))
                 except Exception:
                     pass
                 offset = end
@@ -1193,8 +1196,9 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
 
     custom_salts: list[bytes] = []
     try:
-        if dn.net.mdtables.FieldRVA:
-            for row in dn.net.mdtables.FieldRVA:
+        rva_tbl = getattr(dn.net.mdtables, "FieldRva", None) or getattr(dn.net.mdtables, "FieldRVA", None)
+        if rva_tbl:
+            for row in rva_tbl:
                 off = dn.get_offset_from_rva(row.Rva)
                 if 0 <= off <= len(raw_pe) - 32:
                     cand = raw_pe[off : off + 32]
@@ -1218,19 +1222,45 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
         "XenoClient": "XenoRAT",
         "PureHVNC": "PureHVNC",
         "Orcus.Shared.Communication": "Orcus RAT",
+        "OpenRatInst": "OpenRAT Client",
+        "BatRat_SecKey_": "Bat sRAT C2 Auth",
+        "WinHostService_": "Bat sRAT Mutex",
     }
     for us_str in user_strings:
         for needle, desc in markers.items():
             if needle.lower() in us_str.lower() and desc not in info["rat_indicators"]:
                 info["rat_indicators"].append(desc)
 
+    if b"Stealer.Salsa" in raw_pe and "Bat sRAT / Stealer.Salsa" not in info["rat_indicators"]:
+        info["rat_indicators"].append("Bat sRAT / Stealer.Salsa")
+
+    if (
+        "AmsiScanBuffer" in user_strings
+        and "amsi.dll" in user_strings
+        and b"VirtualProtect" in raw_pe
+        and b"WriteByte" in raw_pe
+    ):
+        info["il_amsi_patch"] = True
+        if "IL Byte-Write AMSI Patch" not in info["rat_indicators"]:
+            info["rat_indicators"].append("IL Byte-Write AMSI Patch")
+
     cfg = try_decrypt_xworm_config(user_strings)
     if not cfg:
         cfg = try_decrypt_async_quasar_pulsar_liberium_config(user_strings, custom_salts)
     if not cfg:
         cfg = try_decrypt_liberium_bijection_config(dn, user_strings)
+    if not cfg:
+        cfg = try_extract_openrat_config(dn, user_strings_with_off, raw_pe)
+    if not cfg:
+        cfg = try_extract_bat_srat_config(dn, user_strings, raw_pe)
     if cfg:
         info["extracted_config"] = cfg
+
+    stage2 = try_unpack_openrat_aes_gzip_loader(user_strings)
+    if not stage2:
+        stage2 = try_unpack_vanish_fib_gzip_loader(dn, raw_pe)
+    if stage2:
+        info["_unpacked_stage2_bytes"] = stage2
 
     return info
 
@@ -1245,6 +1275,341 @@ def _bounded_gunzip_or_raw(blob: bytes, limit: int = 16 * 1024 * 1024) -> bytes:
         except Exception:
             pass
     return blob
+
+
+def _iter_dotnet_methods_il(dn: dnfile.dnPE, raw_pe: bytes) -> list[tuple[int, str, bytes]]:
+    methods: list[tuple[int, str, bytes]] = []
+    if not dn.net or not dn.net.mdtables or not dn.net.mdtables.MethodDef:
+        return methods
+    for idx, m in enumerate(dn.net.mdtables.MethodDef):
+        if not m.Rva:
+            continue
+        try:
+            off = dn.get_offset_from_rva(m.Rva)
+            if off < 0 or off >= len(raw_pe):
+                continue
+            b0 = raw_pe[off]
+            if (b0 & 3) == 2:
+                sz = b0 >> 2
+                hdr = 1
+            elif (b0 & 3) == 3 and off + 12 <= len(raw_pe):
+                sz = struct.unpack_from("<I", raw_pe, off + 4)[0]
+                hdr = (raw_pe[off + 1] >> 4) * 4
+            else:
+                continue
+            if hdr >= 1 and 0 < sz <= 1048576 and off + hdr + sz <= len(raw_pe):
+                methods.append((idx + 1, str(m.Name or ""), raw_pe[off + hdr : off + hdr + sz]))
+        except Exception:
+            continue
+    return methods
+
+
+def _get_fieldrva_bytes(dn: dnfile.dnPE, raw_pe: bytes) -> dict[int, bytes]:
+    out: dict[int, bytes] = {}
+    tbl = getattr(dn.net.mdtables, "FieldRva", None) or getattr(dn.net.mdtables, "FieldRVA", None)
+    if not tbl:
+        return out
+    for row in tbl:
+        try:
+            off = dn.get_offset_from_rva(row.Rva)
+            fidx = int(getattr(row.Field, "row_index", 0) or 0)
+            if fidx > 0 and 0 <= off < len(raw_pe):
+                out[0x04000000 | fidx] = raw_pe[off : min(len(raw_pe), off + 512)]
+        except Exception:
+            continue
+    return out
+
+
+def _read_il_int(code: bytes, pos: int) -> tuple[int, int] | None:
+    if pos >= len(code):
+        return None
+    op = code[pos]
+    if 0x16 <= op <= 0x1E:
+        return (op - 0x16, pos + 1)
+    if op == 0x15:
+        return (-1, pos + 1)
+    if op == 0x1F and pos + 2 <= len(code):
+        return (struct.unpack_from("b", code, pos + 1)[0], pos + 2)
+    if op == 0x20 and pos + 5 <= len(code):
+        return (struct.unpack_from("<i", code, pos + 1)[0], pos + 5)
+    return None
+
+
+def try_unpack_openrat_aes_gzip_loader(user_strings: list[str]) -> bytes | None:
+    b64_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+    b64_strs = [s for s in user_strings if len(s) >= 24 and set(s) <= b64_chars]
+    if len(b64_strs) < 4:
+        return None
+
+    key_iv_cands: list[bytes] = []
+    payload_chunks: list[str] = []
+    for s in b64_strs:
+        try:
+            pad = (-len(s)) % 4
+            dec = base64.b64decode(s + ("=" * pad), validate=True) if pad == 0 else b""
+            if len(s) == 64 and len(dec) == 48:
+                key_iv_cands.append(dec)
+                continue
+        except Exception:
+            pass
+        payload_chunks.append(s)
+
+    if not key_iv_cands or len(payload_chunks) < 2:
+        return None
+
+    joined = "".join(payload_chunks)
+    pad = (-len(joined)) % 4
+    try:
+        ct = base64.b64decode(joined + ("=" * pad), validate=False)
+    except Exception:
+        return None
+    if len(ct) < 32 or (len(ct) % 16) != 0:
+        return None
+
+    for kv in key_iv_cands:
+        try:
+            pt = AES.new(kv[:32], AES.MODE_CBC, kv[32:48]).decrypt(ct)
+            pad_len = pt[-1]
+            if 1 <= pad_len <= 16 and pt.endswith(bytes([pad_len]) * pad_len):
+                pt = pt[:-pad_len]
+            unpacked = _bounded_gunzip_or_raw(pt, MAX_UNPACKED_RAM_BYTES)
+            if len(unpacked) >= 512 and unpacked[:2] == b"MZ":
+                return unpacked
+        except Exception:
+            continue
+    return None
+
+
+def _parse_cctor_static_ints(methods: list[tuple[int, str, bytes]]) -> dict[int, int]:
+    vals: dict[int, int] = {}
+    for _, name, code in methods:
+        if name != ".cctor":
+            continue
+        pos = 0
+        while pos < len(code):
+            res = _read_il_int(code, pos)
+            if res is not None:
+                val, npos = res
+                if npos + 5 <= len(code) and code[npos] == 0x80:
+                    ftok = struct.unpack_from("<I", code, npos + 1)[0]
+                    vals[ftok] = val & 0xFF
+                    pos = npos + 5
+                    continue
+            pos += 1
+    return vals
+
+
+def _extract_vanish_call_args(methods: list[tuple[int, str, bytes]], target_tok: int, cctor_ints: dict[int, int]) -> list[int] | None:
+    call_sig = b"\x28" + struct.pack("<I", target_tok)
+    for _, _, code in methods:
+        pos = code.find(call_sig)
+        if pos < 15:
+            continue
+        ftoks = []
+        p = max(0, pos - 20)
+        while p <= pos - 5:
+            if code[p] == 0x7E:
+                ft = struct.unpack_from("<I", code, p + 1)[0]
+                if ft in cctor_ints:
+                    ftoks.append(cctor_ints[ft])
+                    p += 5
+                    continue
+            p += 1
+        if len(ftoks) >= 3:
+            return ftoks[-3:]
+    return None
+
+
+def try_unpack_vanish_fib_gzip_loader(dn: dnfile.dnPE, raw_pe: bytes) -> bytes | None:
+    if not dn.net or not dn.net.struct or not dn.net.mdtables or not dn.net.mdtables.ManifestResource:
+        return None
+    methods = _iter_dotnet_methods_il(dn, raw_pe)
+    field_rvas = _get_fieldrva_bytes(dn, raw_pe)
+    if not methods or not field_rvas:
+        return None
+
+    cctor_ints = _parse_cctor_static_ints(methods)
+    r_rva = getattr(dn.net.struct, "ResourcesRva", 0)
+    if not r_rva:
+        return None
+
+    for mid, _, code in methods:
+        m = re.search(rb"\x1e\x8d.{4}\x25\xd0(.{4})", code, re.DOTALL)
+        if not m:
+            continue
+        ktok = struct.unpack_from("<I", m.group(1), 0)[0]
+        key8 = field_rvas.get(ktok, b"")[:8]
+        if len(key8) != 8:
+            continue
+
+        mtok = 0x06000000 | mid
+        args = _extract_vanish_call_args(methods, mtok, cctor_ints) or [0x7A, 0xDB, 0x38]
+        step_xors = [args[code[i] - 3] for i in range(len(code) - 1) if code[i + 1] == 0x61 and code[i] in (3, 4, 5)]
+        if len(step_xors) < 3:
+            step_xors = [args[2], args[1], args[0]]
+
+        mod_matches: list[tuple[int, int]] = []
+        idx = 0
+        while idx < len(code):
+            if code[idx : idx + 1] in (b"\x08", b"\x09") and idx + 1 < len(code):
+                r1 = _read_il_int(code, idx + 1)
+                if r1 and r1[1] < len(code) and code[r1[1]] == 0x5D:
+                    r2 = _read_il_int(code, r1[1] + 1)
+                    if r2 and r2[1] + 2 < len(code) and code[r2[1]] == 0x58 and code[r2[1] + 1] == 0x61:
+                        mod_matches.append((max(1, r1[0]), r2[0]))
+                        idx = r2[1] + 2
+                        continue
+            idx += 1
+
+        rot_m = re.search(rb"\x11.\x19\x63\x11.\x1b\x62\x60", code)
+        if rot_m:
+            rshift, lshift = 3, 5
+        else:
+            rot_m2 = re.search(rb"\x11.\x1f(.)\x63\x11.\x1f(.)\x62\x60", code)
+            if rot_m2:
+                rshift, lshift = rot_m2.group(1)[0] & 7, rot_m2.group(2)[0] & 7
+            else:
+                rshift, lshift = 3, 5
+
+        if len(mod_matches) < 2:
+            mod_matches = [(7, 9), (11, 4)]
+        m1, o1 = mod_matches[0]
+        m2, o2 = mod_matches[1]
+        xk1, xk2, xk3 = step_xors[0], step_xors[1], step_xors[2]
+
+        for rsrc in dn.net.mdtables.ManifestResource:
+            try:
+                f_off = dn.get_offset_from_rva(r_rva) + int(rsrc.Offset)
+                if f_off < 0 or f_off + 4 > len(raw_pe):
+                    continue
+                sz = struct.unpack_from("<I", raw_pe, f_off)[0]
+                if sz < 512 or f_off + 4 + sz > len(raw_pe) or sz > MAX_UNPACKED_RAM_BYTES:
+                    continue
+                enc = raw_pe[f_off + 4 : f_off + 4 + sz]
+                head_len = min(16, len(enc))
+                probe = bytearray(head_len)
+                for i in range(head_len):
+                    v = enc[i] ^ xk1 ^ ((i % m1) + o1)
+                    v = v ^ xk2 ^ ((i % m2) + o2)
+                    v = ((v >> rshift) | (v << lshift)) & 0xFF
+                    probe[i] = v ^ xk3 ^ key8[i % 8]
+                if probe[:2] != b"\x1f\x8b":
+                    continue
+                dec = bytearray(len(enc))
+                for i, b in enumerate(enc):
+                    v = b ^ xk1 ^ ((i % m1) + o1)
+                    v = v ^ xk2 ^ ((i % m2) + o2)
+                    v = ((v >> rshift) | (v << lshift)) & 0xFF
+                    dec[i] = v ^ xk3 ^ key8[i % 8]
+                unpacked = _bounded_gunzip_or_raw(bytes(dec), MAX_UNPACKED_RAM_BYTES)
+                if len(unpacked) >= 512 and unpacked[:2] == b"MZ":
+                    return unpacked
+            except Exception:
+                continue
+    return None
+
+
+def try_extract_openrat_config(dn: dnfile.dnPE, us_with_off: list[tuple[int, str]], raw_pe: bytes) -> dict[str, Any] | None:
+    strings = [s for _, s in us_with_off]
+    if not any("OpenRatInst" in s for s in strings):
+        return None
+    us_map = {off: s for off, s in us_with_off}
+    methods = _iter_dotnet_methods_il(dn, raw_pe)
+
+    c2_hosts: list[str] = []
+    for _, _, code in methods:
+        for m in re.finditer(rb"\x72(.{3})\x70(?:\x20(.{4})|\x1f(.))", code, re.DOTALL):
+            us_off = int.from_bytes(m.group(1), "little")
+            host = us_map.get(us_off, "")
+            if host and re.match(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,15}$|^\d{1,3}(?:\.\d{1,3}){3}$", host):
+                port = struct.unpack_from("<i", m.group(2), 0)[0] if m.group(2) else (m.group(3)[0] if m.group(3) else 0)
+                c2_hosts.append(f"{host}:{port}" if 1 <= port <= 65535 else host)
+
+    if not c2_hosts:
+        for s in strings:
+            if re.match(r"^[A-Za-z0-9.-]+\.(?:net|com|org|ru|xyz|top|cc|pw|club|site|online|ddns\.net|linkpc\.net|duckdns\.org)$", s, re.I):
+                c2_hosts.append(s)
+
+    cfg: dict[str, Any] = {
+        "rat_family": "OpenRAT (.NET)",
+        "hosts": list(dict.fromkeys(c2_hosts)),
+        "mutex": next((s for s in strings if "OpenRatInst" in s), "OpenRatInst"),
+    }
+    win_cls = [s for s in strings if s in ("OpenRatCam", "OpenRatDisp")]
+    if win_cls:
+        cfg["window_classes"] = win_cls
+    if any("winlogon" in s.lower() for s in strings):
+        cfg["persistence"] = "HKCU\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\Shell -> C:\\ProgramData\\Microsoft\\RuntimeBroker\\RuntimeBroker.exe"
+    return cfg
+
+
+def try_extract_bat_srat_config(dn: dnfile.dnPE, user_strings: list[str], raw_pe: bytes) -> dict[str, Any] | None:
+    is_bat = (
+        any("WinHostService_" in s or "BatRat_SecKey_" in s or "X-Rat-Token" in s for s in user_strings)
+        or b"Stealer.Salsa" in raw_pe
+    )
+    if not is_bat:
+        return None
+
+    c2_urls: list[str] = []
+    tokens: list[str] = []
+    mutex_val = ""
+    tasks: list[str] = []
+
+    for s in user_strings:
+        if "http://" in s or "https://" in s:
+            for u in re.findall(r"https?://[^\s\"'<>]{6,140}", s):
+                u_low = u.lower()
+                if "api.country.is" in u_low or "ipify.org" in u_low or "ip-api.com" in u_low:
+                    continue
+                c2_urls.append(u)
+        if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?$", s) and not s.startswith(("127.", "0.")):
+            c2_urls.append(s)
+        if "WinHostService_" in s:
+            mutex_val = s
+        if s.startswith("BatRat_SecKey_"):
+            tokens.append("X-Rat-Token=" + s)
+        if s == "WindowsHostUpdateService" or s == "HostProcessSvchost":
+            tasks.append(s)
+
+    field_rvas = _get_fieldrva_bytes(dn, raw_pe)
+    discovered_k0: int | None = None
+    for chunk in field_rvas.values():
+        if len(chunk) < 12:
+            continue
+        cand_k0 = chunk[0] ^ ord("h") ^ 1
+        test_head = bytes(chunk[i] ^ cand_k0 ^ ((i % 7) + 1) for i in range(min(8, len(chunk))))
+        if test_head.startswith((b"https://", b"http://")):
+            discovered_k0 = cand_k0
+            break
+    if discovered_k0 is not None:
+        skip_decoded = {"amsiscanbuffer", "ntdll.dll", "etweventwrite", "amsi.dll"}
+        for chunk in field_rvas.values():
+            dec_b = bytearray()
+            for i, b in enumerate(chunk):
+                v = b ^ discovered_k0 ^ ((i % 7) + 1)
+                if 32 <= v < 127:
+                    dec_b.append(v)
+                else:
+                    break
+            s_dec = dec_b.decode("ascii", errors="ignore")
+            if len(s_dec) >= 12 and s_dec.lower() not in skip_decoded:
+                if s_dec.startswith(("http://", "https://")):
+                    c2_urls.append(s_dec)
+                elif any(c.isdigit() for c in s_dec) or "token" in s_dec.lower() or "key" in s_dec.lower():
+                    tokens.append("X-Stager-Auth=" + s_dec)
+
+    cfg: dict[str, Any] = {
+        "rat_family": "Bat sRAT / Stealer.Salsa",
+        "c2_endpoints": list(dict.fromkeys(c2_urls)),
+    }
+    if tokens:
+        cfg["auth_tokens"] = list(dict.fromkeys(tokens))
+    if mutex_val:
+        cfg["mutex"] = mutex_val
+    if tasks:
+        cfg["persistence_markers"] = list(dict.fromkeys(tasks))
+    return cfg
 
 
 def extract_script_and_lnk_stager_static(raw_bytes: bytes, rules_dir: Path) -> dict[str, Any] | None:
@@ -1359,6 +1724,7 @@ def inspect_bytes_static(
     full_size: int,
     rules_dir: Path,
     die_detects: list[str] | None = None,
+    _depth: int = 0,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "file": virtual_name,
@@ -1446,10 +1812,55 @@ def inspect_bytes_static(
             pass
 
         dn_res = analyze_dotnet_bytes_static(core_bytes)
+        stage2_bytes = dn_res.pop("_unpacked_stage2_bytes", None)
+        if dn_res.pop("il_amsi_patch", False):
+            result["amsi_patch_found"] = True
         if dn_res.get("is_dotnet") and ".NET CLR" not in ", ".join(result["die_detects"]):
             result["die_detects"].append(".NET CLR")
         if extracted_native_cfg and not dn_res.get("extracted_config"):
             dn_res["extracted_config"] = extracted_native_cfg
+        if stage2_bytes and _depth < 1:
+            st2 = inspect_bytes_static(
+                stage2_bytes,
+                f"{virtual_name}::stage2",
+                len(stage2_bytes),
+                rules_dir,
+                None,
+                _depth=_depth + 1,
+            )
+            seen_yara = {(h.get("namespace"), h.get("rule")) for h in yara_hits}
+            for h in st2.get("rat_yara_hits", []):
+                key = (h.get("namespace"), h.get("rule"))
+                if key not in seen_yara:
+                    yara_hits.append(h)
+                    seen_yara.add(key)
+            result["rat_yara_hits"] = yara_hits
+            result["telegram_rat_c2_tokens"] = sorted(
+                set(result["telegram_rat_c2_tokens"]) | set(st2.get("telegram_rat_c2_tokens", []))
+            )
+            result["discord_rat_c2_webhooks"] = sorted(
+                set(result["discord_rat_c2_webhooks"]) | set(st2.get("discord_rat_c2_webhooks", []))
+            )
+            if st2.get("amsi_patch_found"):
+                result["amsi_patch_found"] = True
+            st2_dn = st2.get("rat_analysis") or {}
+            for ind in st2_dn.get("rat_indicators", []):
+                if ind not in dn_res["rat_indicators"]:
+                    dn_res["rat_indicators"].append(ind)
+            for pinv in st2_dn.get("suspicious_pinvokes", []):
+                if pinv not in dn_res["suspicious_pinvokes"]:
+                    dn_res["suspicious_pinvokes"].append(pinv)
+            if st2_dn.get("extracted_config"):
+                dn_res["extracted_config"] = st2_dn["extracted_config"]
+            result["unpacked_stage2"] = {
+                "analyzed_object": st2.get("analyzed_object"),
+                "file_size": st2.get("file_size"),
+                "sha256_core": st2.get("sha256_core"),
+                "max_section_entropy": st2.get("max_section_entropy"),
+                "die_detects": st2.get("die_detects", []),
+                "verdict": st2.get("verdict"),
+                "rat_risk_score": st2.get("rat_risk_score"),
+            }
         result["rat_analysis"] = dn_res
     elif extracted_native_cfg:
         result["rat_analysis"] = {"is_dotnet": False, "extracted_config": extracted_native_cfg}
@@ -1495,7 +1906,7 @@ def inspect_file_static(filepath: Path, rules_dir: Path, zip_pw: str = "infected
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="AntiRAT v1.0 Static Deep Inspector")
+    parser = argparse.ArgumentParser(description="AntiRAT v1.1 Static Deep Inspector")
     parser.add_argument("target", nargs="?", type=Path)
     parser.add_argument(
         "--rules-dir",

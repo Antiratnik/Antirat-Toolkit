@@ -292,6 +292,19 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
         queueFile(f.secondary_file_path, f.family);
     }
 
+    for (const auto& f : findings) {
+        if (f.file_path.empty()) continue;
+        std::filesystem::path parentDir = std::filesystem::path(f.file_path).parent_path();
+        std::wstring parentLow = ToLowerW(parentDir.wstring());
+        if (parentLow == L"c:\\programdata\\microsoft\\runtimebroker" ||
+            (parentLow.size() > 8 && parentLow.rfind(L"\\appdata\\local\\svchost") == parentLow.size() - 22)) {
+            std::error_code ec;
+            if (std::filesystem::exists(parentDir, ec) && std::filesystem::is_empty(parentDir, ec)) {
+                std::filesystem::remove(parentDir, ec);
+            }
+        }
+    }
+
     return logs;
 }
 
