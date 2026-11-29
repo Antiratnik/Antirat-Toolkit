@@ -39,3 +39,6 @@ antirat.exe --inspect sample.zip
 antirat.exe --update-intel
 antirat.exe --selftest
 ```
+
+## Социальные сети:
+- Telegram: https://t.me/antiratnik
