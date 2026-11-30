@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <aclapi.h>
 #include <shellapi.h>
 #include <bcrypt.h>
 #include <compressapi.h>
@@ -66,6 +67,7 @@ struct UiState {
 
     std::mutex statusMtx;
     std::wstring statusText = L"Готов к установке";
+    std::filesystem::path mainLauncherPath;
 };
 
 UiState g_ui;
@@ -158,7 +160,7 @@ void RegisterUninstallEntry(const std::filesystem::path& installDir, uint64_t to
     std::wstring iconFile = (installDir / L"antirat_gui.exe").wstring();
 
     setStr(L"DisplayName", L"AntiRAT");
-    setStr(L"DisplayVersion", L"1.1.0");
+    setStr(L"DisplayVersion", L"1.2.0");
     setStr(L"Publisher", L"AntiRAT Toolkit");
     setStr(L"InstallLocation", installDir.wstring());
     setStr(L"DisplayIcon", iconFile);
@@ -183,6 +185,16 @@ void SetUiStatus(const std::wstring& msg, int pct) {
 
 void CloseExistingInstancesInDir(const std::wstring& lowerDirPrefix) {
     if (lowerDirPrefix.size() < 6) return;
+    HANDLE hTok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) {
+        TOKEN_PRIVILEGES tp{};
+        if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        }
+        CloseHandle(hTok);
+    }
     DWORD selfPid = GetCurrentProcessId();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
@@ -192,22 +204,265 @@ void CloseExistingInstancesInDir(const std::wstring& lowerDirPrefix) {
     if (Process32FirstW(snap, &pe)) {
         do {
             if (pe.th32ProcessID == 0 || pe.th32ProcessID == 4 || pe.th32ProcessID == selfPid) continue;
-            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
-            if (!hp) continue;
+            HANDLE hq = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!hq) continue;
             wchar_t pbuf[MAX_PATH * 2]{};
             DWORD sz = MAX_PATH * 2;
-            if (QueryFullProcessImageNameW(hp, 0, pbuf, &sz)) {
+            bool match = false;
+            if (QueryFullProcessImageNameW(hq, 0, pbuf, &sz)) {
                 std::wstring full(pbuf, sz);
                 for (auto& c : full) c = static_cast<wchar_t>(towlower(c));
-                if (full.rfind(lowerDirPrefix, 0) == 0) {
+                match = (full.rfind(lowerDirPrefix, 0) == 0);
+            }
+            CloseHandle(hq);
+            if (match) {
+                HANDLE hp = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                if (hp) {
                     TerminateProcess(hp, 0);
-                    WaitForSingleObject(hp, 2000);
+                    WaitForSingleObject(hp, 2500);
+                    CloseHandle(hp);
                 }
             }
-            CloseHandle(hp);
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+}
+
+void EnableSetupPrivileges() {
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) return;
+    for (const wchar_t* priv : {L"SeTakeOwnershipPrivilege", L"SeRestorePrivilege", L"SeBackupPrivilege"}) {
+        TOKEN_PRIVILEGES tp{};
+        if (LookupPrivilegeValueW(nullptr, priv, &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        }
+    }
+    CloseHandle(hTok);
+}
+
+bool IsSetupElevated() {
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) return false;
+    TOKEN_ELEVATION te{};
+    DWORD sz = sizeof(te);
+    bool ok = GetTokenInformation(hTok, TokenElevation, &te, sz, &sz) != FALSE && te.TokenIsElevated != 0;
+    CloseHandle(hTok);
+    return ok;
+}
+
+bool IsPathReparsePointSetup(const std::filesystem::path& p) {
+    DWORD attrs = GetFileAttributesW(p.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+void UnlockInstallTreeForSetup(const std::filesystem::path& rootDir) {
+    if (!IsSetupElevated() || !std::filesystem::exists(rootDir)) return;
+    EnableSetupPrivileges();
+
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID pAdmins = nullptr;
+    PSID pSystem = nullptr;
+    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                  DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &pAdmins)) {
+        return;
+    }
+    if (!AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &pSystem)) {
+        FreeSid(pAdmins);
+        return;
+    }
+
+    auto unlockOne = [&](const std::wstring& p) {
+        std::wstring mut = p;
+        SetNamedSecurityInfoW(mut.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, pAdmins, nullptr, nullptr, nullptr);
+        EXPLICIT_ACCESSW ea[2]{};
+        DWORD inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        ea[0].grfAccessPermissions = GENERIC_ALL;
+        ea[0].grfAccessMode = SET_ACCESS;
+        ea[0].grfInheritance = inherit;
+        ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[0].Trustee.ptstrName = static_cast<LPWSTR>(pAdmins);
+        ea[1].grfAccessPermissions = GENERIC_ALL;
+        ea[1].grfAccessMode = SET_ACCESS;
+        ea[1].grfInheritance = inherit;
+        ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[1].Trustee.ptstrName = static_cast<LPWSTR>(pSystem);
+        PACL pAcl = nullptr;
+        if (SetEntriesInAclW(2, ea, nullptr, &pAcl) == ERROR_SUCCESS && pAcl) {
+            SetNamedSecurityInfoW(mut.data(), SE_FILE_OBJECT,
+                                  DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                  nullptr, nullptr, pAcl, nullptr);
+            LocalFree(pAcl);
+        }
+    };
+
+    std::error_code ec;
+    unlockOne(rootDir.wstring());
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             rootDir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (!entry.is_symlink(ec)) {
+            unlockOne(entry.path().wstring());
+        }
+    }
+    FreeSid(pSystem);
+    FreeSid(pAdmins);
+}
+
+void LockPathToAdminsAndSystem(const std::filesystem::path& targetPath, bool allowUsersReadExec) {
+    if (!IsSetupElevated() || !std::filesystem::exists(targetPath)) return;
+    EnableSetupPrivileges();
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID pAdmins = nullptr;
+    PSID pSystem = nullptr;
+    PSID pUsers = nullptr;
+    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                  DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &pAdmins)) return;
+    if (!AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &pSystem)) {
+        FreeSid(pAdmins);
+        return;
+    }
+    if (allowUsersReadExec) {
+        AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                 DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &pUsers);
+    }
+
+    EXPLICIT_ACCESSW ea[4]{};
+    DWORD cnt = 2;
+    DWORD inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+    ea[0].grfAccessPermissions = GENERIC_ALL;
+    ea[0].grfAccessMode = SET_ACCESS;
+    ea[0].grfInheritance = inherit;
+    ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[0].Trustee.ptstrName = static_cast<LPWSTR>(pAdmins);
+
+    ea[1].grfAccessPermissions = GENERIC_ALL;
+    ea[1].grfAccessMode = SET_ACCESS;
+    ea[1].grfInheritance = inherit;
+    ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[1].Trustee.ptstrName = static_cast<LPWSTR>(pSystem);
+
+    if (pUsers) {
+        ea[2].grfAccessPermissions = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                                     FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
+        ea[2].grfAccessMode = DENY_ACCESS;
+        ea[2].grfInheritance = inherit;
+        ea[2].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[2].Trustee.ptstrName = static_cast<LPWSTR>(pUsers);
+
+        ea[3].grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        ea[3].grfAccessMode = SET_ACCESS;
+        ea[3].grfInheritance = inherit;
+        ea[3].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[3].Trustee.ptstrName = static_cast<LPWSTR>(pUsers);
+        cnt = 4;
+    }
+
+    PACL pAcl = nullptr;
+    if (SetEntriesInAclW(cnt, ea, nullptr, &pAcl) == ERROR_SUCCESS && pAcl) {
+        std::wstring pStr = targetPath.wstring();
+        SetNamedSecurityInfoW(const_cast<LPWSTR>(pStr.c_str()), SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                              nullptr, nullptr, pAcl, nullptr);
+        LocalFree(pAcl);
+    }
+
+    if (pUsers) FreeSid(pUsers);
+    FreeSid(pSystem);
+    FreeSid(pAdmins);
+}
+
+void LockInstallTreeSystemStrict(const std::filesystem::path& rootDir) {
+    if (!IsSetupElevated() || !std::filesystem::exists(rootDir)) return;
+    EnableSetupPrivileges();
+
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID pAdmins = nullptr;
+    PSID pSystem = nullptr;
+    PSID pUsers = nullptr;
+    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                  DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &pAdmins)) return;
+    if (!AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &pSystem)) {
+        FreeSid(pAdmins);
+        return;
+    }
+    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                  DOMAIN_ALIAS_RID_USERS, 0, 0, 0, 0, 0, 0, &pUsers)) {
+        FreeSid(pSystem);
+        FreeSid(pAdmins);
+        return;
+    }
+
+    const DWORD denyMask = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
+                           FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
+    const DWORD inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+    EXPLICIT_ACCESSW ea[5]{};
+    ea[0].grfAccessPermissions = denyMask;
+    ea[0].grfAccessMode = DENY_ACCESS;
+    ea[0].grfInheritance = inherit;
+    ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[0].Trustee.ptstrName = static_cast<LPWSTR>(pUsers);
+
+    ea[1].grfAccessPermissions = denyMask;
+    ea[1].grfAccessMode = DENY_ACCESS;
+    ea[1].grfInheritance = inherit;
+    ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[1].Trustee.ptstrName = static_cast<LPWSTR>(pAdmins);
+
+    ea[2].grfAccessPermissions = GENERIC_ALL;
+    ea[2].grfAccessMode = SET_ACCESS;
+    ea[2].grfInheritance = inherit;
+    ea[2].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[2].Trustee.ptstrName = static_cast<LPWSTR>(pSystem);
+
+    ea[3].grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    ea[3].grfAccessMode = SET_ACCESS;
+    ea[3].grfInheritance = inherit;
+    ea[3].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[3].Trustee.ptstrName = static_cast<LPWSTR>(pAdmins);
+
+    ea[4].grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    ea[4].grfAccessMode = SET_ACCESS;
+    ea[4].grfInheritance = inherit;
+    ea[4].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[4].Trustee.ptstrName = static_cast<LPWSTR>(pUsers);
+
+    PACL pAcl = nullptr;
+    if (SetEntriesInAclW(5, ea, nullptr, &pAcl) == ERROR_SUCCESS && pAcl) {
+        auto applyStrict = [&](const std::wstring& p) {
+            std::wstring mut = p;
+            SetNamedSecurityInfoW(
+                mut.data(), SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                pSystem, nullptr, pAcl, nullptr);
+        };
+
+        auto isRuntimeWritableRel = [&](const std::filesystem::path& item) -> bool {
+            std::error_code relEc;
+            std::wstring rel = std::filesystem::relative(item, rootDir, relEc).wstring();
+            for (auto& ch : rel) ch = static_cast<wchar_t>(towlower(ch));
+            return rel == L"rules" || rel.rfind(L"rules\\", 0) == 0 ||
+                   rel == L"tools" || rel.rfind(L"tools\\", 0) == 0 ||
+                   rel == L"quarantine" || rel.rfind(L"quarantine\\", 0) == 0 ||
+                   rel == L"settings.json";
+        };
+
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                 rootDir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (!isRuntimeWritableRel(entry.path()) && !IsPathReparsePointSetup(entry.path())) {
+                applyStrict(entry.path().wstring());
+            }
+        }
+        applyStrict(rootDir.wstring());
+        LocalFree(pAcl);
+    }
+
+    FreeSid(pUsers);
+    FreeSid(pSystem);
+    FreeSid(pAdmins);
 }
 
 bool ExtractEmbeddedPackage(const std::filesystem::path& installDir,
@@ -283,11 +538,16 @@ bool ExtractEmbeddedPackage(const std::filesystem::path& installDir,
         outError = L"Не удалось создать папку установки. Выберите другую папку или запустите от администратора.";
         return false;
     }
+    if (IsPathReparsePointSetup(installDir)) {
+        outError = L"Целевая папка является символической ссылкой или junction. Установка в неё заблокирована.";
+        return false;
+    }
     auto canonBase = std::filesystem::weakly_canonical(installDir, ec);
     std::wstring basePrefix = canonBase.wstring();
     for (auto& c : basePrefix) c = static_cast<wchar_t>(towlower(c));
     if (!basePrefix.empty() && basePrefix.back() != L'\\') basePrefix.push_back(L'\\');
     CloseExistingInstancesInDir(basePrefix);
+    UnlockInstallTreeForSetup(canonBase);
 
     size_t pos = 0;
     if (rawBuf.size() < 4) {
@@ -358,6 +618,64 @@ bool ExtractEmbeddedPackage(const std::filesystem::path& installDir,
     SetUiStatus(L"Регистрация ярлыков и деинсталлятора...", 96);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     std::filesystem::path mainExe = canonBase / L"antirat_gui.exe";
+    uint8_t rnd[3]{};
+    if (BCryptGenRandom(nullptr, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+        wchar_t hexName[32]{};
+        wsprintfW(hexName, L"ar_ldr_%02x%02x%02x.exe", rnd[0], rnd[1], rnd[2]);
+        std::filesystem::path polyExe = canonBase / hexName;
+        std::error_code cpEc;
+        for (const auto& oldEntry : std::filesystem::directory_iterator(canonBase, cpEc)) {
+            if (oldEntry.is_regular_file(cpEc) && oldEntry.path().filename().wstring().rfind(L"ar_ldr_", 0) == 0) {
+                std::filesystem::remove(oldEntry.path(), cpEc);
+            }
+        }
+        std::filesystem::copy_file(mainExe, polyExe, std::filesystem::copy_options::overwrite_existing, cpEc);
+        if (!cpEc && std::filesystem::exists(polyExe)) {
+            mainExe = polyExe;
+        }
+    }
+    g_ui.mainLauncherPath = mainExe;
+
+    wchar_t progDataBuf[MAX_PATH]{};
+    std::filesystem::path progDataDir = L"C:\\ProgramData\\AntiRAT";
+    if (GetEnvironmentVariableW(L"ProgramData", progDataBuf, MAX_PATH) > 0) {
+        progDataDir = std::filesystem::path(progDataBuf) / L"AntiRAT";
+    }
+    std::filesystem::create_directories(progDataDir, ec);
+    LockPathToAdminsAndSystem(progDataDir, false);
+
+    std::filesystem::path quarDir = canonBase / L"quarantine";
+    std::filesystem::path toolsDir = canonBase / L"tools";
+    std::filesystem::path rulesDir = canonBase / L"rules";
+    std::filesystem::path settingsFile = canonBase / L"settings.json";
+    std::filesystem::create_directories(quarDir, ec);
+    std::filesystem::create_directories(toolsDir, ec);
+    std::filesystem::create_directories(rulesDir, ec);
+    if (!std::filesystem::exists(settingsFile, ec)) {
+        std::ofstream sf(settingsFile, std::ios::binary);
+        if (sf) sf << "{}\n";
+    }
+
+    LockInstallTreeSystemStrict(canonBase);
+    LockPathToAdminsAndSystem(quarDir, false);
+    LockPathToAdminsAndSystem(toolsDir, true);
+    LockPathToAdminsAndSystem(rulesDir, true);
+    LockPathToAdminsAndSystem(settingsFile, true);
+
+    std::filesystem::path shieldDll = canonBase / L"antirat_shield.dll";
+    if (std::filesystem::exists(shieldDll)) {
+        HMODULE hSh = LoadLibraryW(shieldDll.c_str());
+        if (hSh) {
+            using FnInstallGuards = void(*)(const wchar_t*);
+            auto fn = reinterpret_cast<FnInstallGuards>(reinterpret_cast<void*>(GetProcAddress(hSh, "AntiRatInstallGuards")));
+            if (fn) {
+                std::wstring fnOnly = mainExe.filename().wstring();
+                fn(fnOnly.c_str());
+            }
+            FreeLibrary(hSh);
+        }
+    }
+
     std::filesystem::path icoPath = canonBase / L"assets" / L"antirat.ico";
 
     wchar_t folder[MAX_PATH]{};
@@ -546,7 +864,9 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     if (g_ui.optLaunch) {
                         wchar_t dirBuf[MAX_PATH * 2]{};
                         GetWindowTextW(g_ui.hEditPath, dirBuf, MAX_PATH * 2);
-                        std::filesystem::path appExe = std::filesystem::path(dirBuf) / L"antirat_gui.exe";
+                        std::filesystem::path appExe = !g_ui.mainLauncherPath.empty()
+                            ? g_ui.mainLauncherPath
+                            : (std::filesystem::path(dirBuf) / L"antirat_gui.exe");
                         ShellExecuteW(nullptr, L"open", appExe.c_str(), nullptr, dirBuf, SW_SHOWNORMAL);
                     }
                     PostQuitMessage(0);
@@ -644,7 +964,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             SelectObject(memDc, g_ui.hFontSub);
             SetTextColor(memDc, RGB(154, 160, 172));
             RECT rcSub{80, 49, 500, 72};
-            DrawTextW(memDc, L"Мастер установки v1.1 • Защита от троянов удалённого доступа", -1, &rcSub, DT_LEFT | DT_SINGLELINE);
+            DrawTextW(memDc, L"Мастер установки v1.2 • Защита от троянов удалённого доступа", -1, &rcSub, DT_LEFT | DT_SINGLELINE);
 
             SelectObject(memDc, g_ui.hFontBold);
             SetTextColor(memDc, RGB(230, 232, 236));
@@ -717,20 +1037,71 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool silent = false;
+    bool noUac = false;
+    bool launchAfter = false;
     std::wstring customDir;
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             std::wstring a = argv[i];
             if (a == L"--silent" || a == L"/S") silent = true;
+            else if (a == L"--no-uac") noUac = true;
+            else if (a == L"--launch-after") launchAfter = true;
             else if (a == L"--dir" && i + 1 < argc) customDir = argv[++i];
         }
         LocalFree(argv);
     }
 
+    if (!noUac) {
+        HANDLE hTok = nullptr;
+        bool elev = false;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok)) {
+            TOKEN_ELEVATION te{};
+            DWORD sz = sizeof(te);
+            elev = (GetTokenInformation(hTok, TokenElevation, &te, sz, &sz) != FALSE && te.TokenIsElevated != 0);
+            CloseHandle(hTok);
+        }
+        if (!elev) {
+            wchar_t selfPath[MAX_PATH * 2]{};
+            GetModuleFileNameW(nullptr, selfPath, MAX_PATH * 2);
+            auto quoteArg = [](const std::wstring& s) -> std::wstring {
+                std::wstring q = L"\"";
+                size_t bs = 0;
+                for (wchar_t ch : s) {
+                    if (ch == L'\\') {
+                        ++bs;
+                    } else if (ch == L'"') {
+                        q.append(bs * 2 + 1, L'\\');
+                        q.push_back(L'"');
+                        bs = 0;
+                    } else {
+                        q.append(bs, L'\\');
+                        q.push_back(ch);
+                        bs = 0;
+                    }
+                }
+                q.append(bs * 2, L'\\');
+                q.push_back(L'"');
+                return q;
+            };
+            std::wstring fwd = L"--no-uac";
+            if (silent) fwd += L" --silent";
+            if (launchAfter) fwd += L" --launch-after";
+            if (!customDir.empty()) fwd += L" --dir " + quoteArg(customDir);
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"runas", selfPath, fwd.c_str(), nullptr, SW_SHOWNORMAL)) > 32) {
+                return 0;
+            }
+        }
+    }
+
     if (silent) {
         std::wstring err;
         std::wstring dir = customDir.empty() ? DefaultInstallDirectory() : customDir;
-        return ExtractEmbeddedPackage(dir, true, true, err) ? 0 : 1;
+        if (!ExtractEmbeddedPackage(dir, true, true, err)) return 1;
+        if (launchAfter && !g_ui.mainLauncherPath.empty() && std::filesystem::exists(g_ui.mainLauncherPath)) {
+            ShellExecuteW(nullptr, L"open", g_ui.mainLauncherPath.c_str(), nullptr,
+                          g_ui.mainLauncherPath.parent_path().c_str(), SW_SHOWNORMAL);
+        }
+        return 0;
     }
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -752,7 +1123,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
 
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     HWND hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"Установка AntiRAT v1.1",
+        0, wc.lpszClassName, L"Установка AntiRAT v1.2",
         style, posX, posY, winW, winH,
         nullptr, nullptr, hInst, nullptr);
 

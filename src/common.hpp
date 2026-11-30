@@ -1,15 +1,67 @@
 #pragma once
 
 #include <windows.h>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace antirat {
+
+template <size_t N, uint8_t K>
+struct XorLitA {
+    std::array<uint8_t, (N > 1 ? N - 1 : 1)> buf{};
+    constexpr XorLitA(const char (&s)[N]) {
+        for (size_t i = 0; i + 1 < N; ++i) {
+            buf[i] = static_cast<uint8_t>(s[i]) ^ static_cast<uint8_t>(K + (i * 13U));
+        }
+    }
+    std::string str() const {
+        if constexpr (N <= 1) return {};
+        std::string out(N - 1, '\0');
+        volatile uint8_t vk = K;
+        uint8_t base = vk;
+        for (size_t i = 0; i < N - 1; ++i) {
+            out[i] = static_cast<char>(buf[i] ^ static_cast<uint8_t>(base + (i * 13U)));
+        }
+        return out;
+    }
+};
+
+template <size_t N, uint16_t K>
+struct XorLitW {
+    std::array<uint16_t, (N > 1 ? N - 1 : 1)> buf{};
+    constexpr XorLitW(const wchar_t (&s)[N]) {
+        for (size_t i = 0; i + 1 < N; ++i) {
+            buf[i] = static_cast<uint16_t>(s[i]) ^ static_cast<uint16_t>(K + (i * 29U));
+        }
+    }
+    std::wstring str() const {
+        if constexpr (N <= 1) return {};
+        std::wstring out(N - 1, L'\0');
+        volatile uint16_t vk = K;
+        uint16_t base = vk;
+        for (size_t i = 0; i < N - 1; ++i) {
+            out[i] = static_cast<wchar_t>(buf[i] ^ static_cast<uint16_t>(base + (i * 29U)));
+        }
+        return out;
+    }
+};
+
+#define XOR_A(s) ([]() -> std::string { \
+    static constexpr ::antirat::XorLitA<sizeof(s), static_cast<uint8_t>(((__COUNTER__ * 37U) + (sizeof(s) * 19U) + 0x5AU) & 0xFFU)> x(s); \
+    return x.str(); \
+}())
+
+#define XOR_W(s) ([]() -> std::wstring { \
+    static constexpr ::antirat::XorLitW<sizeof(s) / sizeof(wchar_t), static_cast<uint16_t>(((__COUNTER__ * 43U) + (sizeof(s) * 23U) + 0x5A3CU) & 0xFFFFU)> x(s); \
+    return x.str(); \
+}())
 
 enum class Severity : int {
     LOW = 1,
@@ -50,7 +102,8 @@ enum class Category {
     SCHEDULED_TASK,
     USB_WORM_LNK,
     HOSTS_HIJACK,
-    BOOTKIT_INTEGRITY
+    BOOTKIT_INTEGRITY,
+    WINLOCKER_THREAT
 };
 
 inline const char* CategoryToString(Category c) {
@@ -77,6 +130,7 @@ inline const char* CategoryToString(Category c) {
         case Category::USB_WORM_LNK:           return "usb_worm_lnk";
         case Category::HOSTS_HIJACK:           return "hosts_hijack";
         case Category::BOOTKIT_INTEGRITY:      return "bootkit_integrity";
+        case Category::WINLOCKER_THREAT:       return "winlocker_threat";
     }
     return "unknown";
 }
@@ -142,6 +196,7 @@ struct PEAnalysis {
     bool has_injector_imports = false;
     bool has_rat_spy_imports = false;
     bool has_critical_proc_import = false;
+    bool has_winlocker_imports = false;
     uint32_t entry_point_rva = 0;
     std::vector<std::string> notable_imports;
     TrustStatus trust = TrustStatus::UNSIGNED;
@@ -164,5 +219,7 @@ bool HttpDownloadToFile(const std::wstring& url, const std::filesystem::path& de
 std::string JsonEscape(const std::string& s);
 std::wstring ParseLnkTargetStatic(const std::filesystem::path& lnk_path);
 bool UnhookLocalNtdll();
+std::vector<std::filesystem::path> EnumerateUserProfileDirs();
+std::shared_ptr<const std::vector<uint8_t>> ReadFileBytesCached(const std::filesystem::path& path, size_t max_bytes = 32ULL * 1024 * 1024);
 
 }

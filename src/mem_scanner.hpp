@@ -32,6 +32,7 @@ private:
     void InspectSingleProcess(
         const ProcessRecord& proc,
         const std::unordered_set<uint32_t>& ancestor_pids,
+        const std::unordered_set<uint32_t>& topmost_fullscreen_pids,
         const std::filesystem::path& dump_dir,
         std::vector<Finding>& out,
         bool scan_memory);

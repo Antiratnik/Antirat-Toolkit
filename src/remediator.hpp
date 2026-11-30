@@ -22,12 +22,13 @@ public:
 
     void PrintQuarantineList() const;
     bool RestoreById(const std::string& id, std::string& out_msg);
+    bool QuarantineFile(const std::wstring& src_path, const std::string& family, std::string& msg);
+    static int RepairBrokenWindowsPolicies(std::vector<std::string>& out_logs);
 
 private:
     std::filesystem::path qdir_;
     std::filesystem::path manifest_path_;
 
-    bool QuarantineFile(const std::wstring& src_path, const std::string& family, std::string& msg);
     bool CleanRegistryFinding(const Finding& f, std::string& msg);
     bool DeleteWmiSubscription(const std::wstring& rel_path, std::string& msg);
     bool CleanDefenderExclusion(const Finding& f, std::string& msg);

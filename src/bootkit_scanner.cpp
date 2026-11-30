@@ -4,6 +4,8 @@
 #include <psapi.h>
 #include <bcrypt.h>
 #include <aclapi.h>
+#include <wincrypt.h>
+#include <mscat.h>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -287,7 +289,50 @@ bool WriteProtectedFileNoSymlink(const std::filesystem::path& p, const std::stri
     return ok != FALSE;
 }
 
-bool HasUefiCaEmbeddedSignature(const std::filesystem::path& efiPath) {
+bool EnablePrivilegeW(const wchar_t* privName) {
+    HANDLE hTok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hTok)) return false;
+    LUID luid{};
+    bool ok = LookupPrivilegeValueW(nullptr, privName, &luid) != FALSE;
+    if (ok) {
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ok = AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), nullptr, nullptr) != FALSE &&
+             GetLastError() == ERROR_SUCCESS;
+    }
+    CloseHandle(hTok);
+    return ok;
+}
+
+std::string BytesToHexLower(const uint8_t* data, size_t len) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (size_t i = 0; i < len; ++i) oss << std::setw(2) << static_cast<int>(data[i]);
+    return oss.str();
+}
+
+std::string ComputePeAuthenticodeSha256(const std::filesystem::path& filePath) {
+    HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return {};
+    HCATADMIN hCat = nullptr;
+    if (!CryptCATAdminAcquireContext2(&hCat, nullptr, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) {
+        CloseHandle(hFile);
+        return {};
+    }
+    DWORD sz = 64;
+    std::vector<BYTE> digest(sz);
+    BOOL ok = CryptCATAdminCalcHashFromFileHandle2(hCat, hFile, &sz, digest.data(), 0);
+    CryptCATAdminReleaseContext(hCat, 0);
+    CloseHandle(hFile);
+    if (!ok || sz == 0) return {};
+    return BytesToHexLower(digest.data(), sz);
+}
+
+bool HasUefiCaEmbeddedSignature(const std::filesystem::path& efiPath, bool* outIsLegacyUefiPublisher = nullptr) {
+    if (outIsLegacyUefiPublisher) *outIsLegacyUefiPublisher = false;
     std::ifstream in(efiPath, std::ios::binary | std::ios::ate);
     if (!in) return false;
     std::streamsize fsz = in.tellg();
@@ -309,19 +354,312 @@ bool HasUefiCaEmbeddedSignature(const std::filesystem::path& efiPath) {
     if (static_cast<uint64_t>(secDir.VirtualAddress) + secDir.Size > buf.size()) return false;
 
     std::string certBlob(reinterpret_cast<const char*>(buf.data() + secDir.VirtualAddress), secDir.Size);
+    if (outIsLegacyUefiPublisher) {
+        bool has3rdPartyPublisher = (certBlob.find("Microsoft Windows UEFI Driver Publisher") != std::string::npos);
+        bool hasProdPca = (certBlob.find("Microsoft Windows Production PCA") != std::string::npos);
+        if (has3rdPartyPublisher && !hasProdPca && fsz < 512 * 1024) {
+            *outIsLegacyUefiPublisher = true;
+        }
+    }
     for (const char* signer : {"Microsoft Corporation UEFI CA", "Canonical", "Debian", "Fedora", "Red Hat"}) {
         if (certBlob.find(signer) != std::string::npos) return true;
     }
     return false;
 }
 
+bool IsAlrmEncryptedContainer(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return false;
+    uint8_t hdr[16]{};
+    if (!in.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) return false;
+    if (std::memcmp(hdr, "ALRM", 4) != 0) return false;
+    uint32_t hdrSz = 0;
+    std::memcpy(&hdrSz, hdr + 8, 4);
+    return hdrSz == 512;
+}
+
+bool HasByovdInternalMarkers(const std::filesystem::path& sysPath, std::string& matchedMarker) {
+    std::ifstream in(sysPath, std::ios::binary | std::ios::ate);
+    if (!in) return false;
+    std::streamsize fsz = in.tellg();
+    if (fsz < 512 || fsz > 4 * 1024 * 1024) return false;
+    in.seekg(0, std::ios::beg);
+    std::string raw(static_cast<size_t>(fsz), '\0');
+    if (!in.read(raw.data(), fsz)) return false;
+
+    std::string low = ToLowerA(raw);
+    static const char* kMarkers[] = {
+        "rtcore64", "rtcore32", "dbutil_2_3", "dbutildrv2", "iqvw64e",
+        "enetechnology", "eneio64", "winring0", "aswarpot", "asrdrv106",
+        "gdrv.pdb", "zam64.pdb", "zamguard"
+    };
+    for (const char* mk : kMarkers) {
+        if (low.find(mk) != std::string::npos) {
+            matchedMarker = mk;
+            return true;
+        }
+        std::string wpat;
+        wpat.reserve(std::strlen(mk) * 2);
+        for (const char* p = mk; *p; ++p) {
+            wpat.push_back(*p);
+            wpat.push_back('\0');
+        }
+        if (raw.find(wpat) != std::string::npos) {
+            matchedMarker = mk;
+            return true;
+        }
+    }
+    return false;
+}
+
+static constexpr const wchar_t* kEfiGlobalGuid = L"{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}";
+static constexpr const wchar_t* kEfiImageSecurityDbGuid = L"{D719B2CB-3D3A-4596-A3BC-DAD00E67656F}";
+static constexpr uint16_t kRescueBootSlot = 0x007E;
+
+bool ReadUefiDbxHasProdPca2011(bool& outReadSucceeded) {
+    outReadSucceeded = false;
+    if (!EnablePrivilegeW(L"SeSystemEnvironmentPrivilege")) return false;
+
+    DWORD bufSize = 128 * 1024;
+    std::vector<uint8_t> buf;
+    DWORD len = 0;
+    while (bufSize <= 2 * 1024 * 1024) {
+        buf.assign(bufSize, 0);
+        SetLastError(ERROR_SUCCESS);
+        len = GetFirmwareEnvironmentVariableW(L"dbx", kEfiImageSecurityDbGuid, buf.data(), bufSize);
+        if (len > 0) break;
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return false;
+        bufSize *= 2;
+    }
+    if (len < 64 || len > buf.size()) return false;
+
+    outReadSucceeded = true;
+    std::string asciiView(reinterpret_cast<const char*>(buf.data()), len);
+    std::string low = ToLowerA(asciiView);
+    return low.find("windows production pca 2011") != std::string::npos;
+}
+
+bool GetPeFileVersion64(const std::filesystem::path& filePath, uint64_t& outVer) {
+    outVer = 0;
+    HMODULE hVer = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hVer) return false;
+
+    using FnGetVerSz = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+    using FnGetVerInfo = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using FnVerQuery = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    auto pSz = reinterpret_cast<FnGetVerSz>(reinterpret_cast<void*>(GetProcAddress(hVer, "GetFileVersionInfoSizeW")));
+    auto pInfo = reinterpret_cast<FnGetVerInfo>(reinterpret_cast<void*>(GetProcAddress(hVer, "GetFileVersionInfoW")));
+    auto pQuery = reinterpret_cast<FnVerQuery>(reinterpret_cast<void*>(GetProcAddress(hVer, "VerQueryValueW")));
+
+    bool ok = false;
+    if (pSz && pInfo && pQuery) {
+        DWORD dummy = 0;
+        std::wstring wpath = filePath.wstring();
+        DWORD sz = pSz(wpath.c_str(), &dummy);
+        if (sz > 0 && sz <= 1024 * 1024) {
+            std::vector<uint8_t> data(sz);
+            if (pInfo(wpath.c_str(), 0, sz, data.data())) {
+                VS_FIXEDFILEINFO* ffi = nullptr;
+                UINT flen = 0;
+                if (pQuery(data.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &flen) && ffi && flen >= sizeof(VS_FIXEDFILEINFO)) {
+                    outVer = (static_cast<uint64_t>(ffi->dwFileVersionMS) << 32) | ffi->dwFileVersionLS;
+                    ok = (outVer != 0);
+                }
+            }
+        }
+    }
+    FreeLibrary(hVer);
+    return ok;
+}
+
+void ClearUefiRescueBootOption() {
+    if (!EnablePrivilegeW(L"SeSystemEnvironmentPrivilege")) return;
+    wchar_t slotName[16]{};
+    wsprintfW(slotName, L"Boot%04X", kRescueBootSlot);
+    SetFirmwareEnvironmentVariableW(slotName, kEfiGlobalGuid, nullptr, 0);
+    uint16_t curNext = 0;
+    if (GetFirmwareEnvironmentVariableW(L"BootNext", kEfiGlobalGuid, &curNext, sizeof(curNext)) == sizeof(curNext) &&
+        curNext == kRescueBootSlot) {
+        SetFirmwareEnvironmentVariableW(L"BootNext", kEfiGlobalGuid, nullptr, 0);
+    }
+}
+
+std::filesystem::path FindVerifiedBootSdi() {
+    wchar_t winDir[MAX_PATH]{};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) == 0) return {};
+    std::filesystem::path cands[] = {
+        std::filesystem::path(winDir) / L"Boot" / L"DVD" / L"EFI" / L"boot.sdi",
+        std::filesystem::path(winDir) / L"Boot" / L"DVD" / L"PCAT" / L"boot.sdi",
+        std::filesystem::path(winDir) / L"System32" / L"Recovery" / L"boot.sdi"
+    };
+    for (const auto& p : cands) {
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec) || std::filesystem::file_size(p, ec) < 512 * 1024) continue;
+        std::ifstream in(p, std::ios::binary);
+        char mag[4]{};
+        if (in.read(mag, 4) && std::memcmp(mag, "$SDI", 4) == 0) {
+            return p;
+        }
+    }
+    return {};
+}
+
+bool PrepareUefiBootNextRescue(const std::wstring& espRoot,
+                               const std::filesystem::path& winBootMgfw,
+                               const std::filesystem::path& bootSdiSrc,
+                               std::vector<std::string>& outLogs) {
+    if (espRoot.empty() || winBootMgfw.empty() || bootSdiSrc.empty()) return false;
+    if (!EnablePrivilegeW(L"SeSystemEnvironmentPrivilege")) return false;
+
+    std::wstring devPath = espRoot;
+    if (!devPath.empty() && devPath.back() == L'\\') devPath.pop_back();
+    HANDLE hVol = CreateFileW(devPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hVol == INVALID_HANDLE_VALUE) return false;
+
+    PARTITION_INFORMATION_EX pix{};
+    DISK_GEOMETRY_EX geom{};
+    DWORD ret1 = 0, ret2 = 0;
+    BOOL okPart = DeviceIoControl(hVol, IOCTL_DISK_GET_PARTITION_INFO_EX, nullptr, 0, &pix, sizeof(pix), &ret1, nullptr);
+    BOOL okGeom = DeviceIoControl(hVol, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0, &geom, sizeof(geom), &ret2, nullptr);
+    CloseHandle(hVol);
+
+    if (!okPart || pix.PartitionStyle != PARTITION_STYLE_GPT) return false;
+    uint32_t sectorSize = (okGeom && geom.Geometry.BytesPerSector >= 512) ? geom.Geometry.BytesPerSector : 512u;
+
+    std::filesystem::path repairDir = L"C:\\ProgramData\\AntiRAT\\BootRepair";
+    std::filesystem::path sdiCopy = repairDir / L"boot.sdi";
+    if (!CopyFileExW(bootSdiSrc.c_str(), sdiCopy.c_str(), nullptr, nullptr, nullptr, 0)) {
+        return false;
+    }
+
+    std::filesystem::path rescueEspDir = std::filesystem::path(espRoot) / L"EFI" / L"AntiRAT_Rescue";
+    std::error_code ec;
+    std::filesystem::create_directories(rescueEspDir, ec);
+    std::filesystem::path rescueBootMgfw = rescueEspDir / L"bootmgfw.efi";
+    std::filesystem::path rescueBcd = rescueEspDir / L"BCD";
+    std::filesystem::remove(rescueBcd, ec);
+
+    if (!CopyFileExW(winBootMgfw.c_str(), rescueBootMgfw.c_str(), nullptr, nullptr, nullptr, 0)) {
+        return false;
+    }
+
+    std::wstring bcdedit = GetSystem32File(L"bcdedit.exe");
+    if (bcdedit.empty() || !std::filesystem::exists(bcdedit)) return false;
+
+    std::wstring bcdW = rescueBcd.wstring();
+    std::string outTxt;
+    DWORD rc = 1;
+    if (!RunSystem32CmdCapture(bcdedit, L"/createstore \"" + bcdW + L"\"", outTxt, rc, 8000) || rc != 0) {
+        return false;
+    }
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /create {bootmgr} /d \"AntiRAT UEFI Rescue\"", outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /create {ramdiskoptions}", outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set {ramdiskoptions} ramdisksdidevice partition=C:", outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set {ramdiskoptions} ramdisksdipath \\ProgramData\\AntiRAT\\BootRepair\\boot.sdi", outTxt, rc, 8000);
+
+    std::string cOut;
+    if (!RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /create /d \"AntiRAT WinRE Repair\" /application osloader", cOut, rc, 8000) || rc != 0) {
+        return false;
+    }
+    std::smatch gm;
+    std::regex grx(R"((\{[0-9a-fA-F-]{32,40}\}))");
+    if (!std::regex_search(cOut, gm, grx) || gm.size() < 2) return false;
+
+    std::wstring newGuid = Utf8ToWide(gm[1].str());
+    std::wstring devSpec = L"ramdisk=[C:]\\ProgramData\\AntiRAT\\BootRepair\\antirat_winre.wim,{ramdiskoptions}";
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set " + newGuid + L" device " + devSpec, outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set " + newGuid + L" osdevice " + devSpec, outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set " + newGuid + L" path \\windows\\system32\\winload.efi", outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set " + newGuid + L" systemroot \\windows", outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set " + newGuid + L" winpe yes", outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set " + newGuid + L" detecthal yes", outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /displayorder " + newGuid, outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /default " + newGuid, outTxt, rc, 8000);
+    RunSystem32CmdCapture(bcdedit, L"/store \"" + bcdW + L"\" /set {bootmgr} timeout 0", outTxt, rc, 8000);
+
+#pragma pack(push, 1)
+    struct EfiHardDriveDp {
+        uint8_t type;
+        uint8_t subType;
+        uint16_t length;
+        uint32_t partNum;
+        uint64_t partStartLba;
+        uint64_t partSizeLba;
+        uint8_t signature[16];
+        uint8_t mbrType;
+        uint8_t sigType;
+    };
+#pragma pack(pop)
+
+    EfiHardDriveDp hdDp{};
+    hdDp.type = 0x04;
+    hdDp.subType = 0x01;
+    hdDp.length = sizeof(EfiHardDriveDp);
+    hdDp.partNum = pix.PartitionNumber;
+    hdDp.partStartLba = static_cast<uint64_t>(pix.StartingOffset.QuadPart) / sectorSize;
+    hdDp.partSizeLba = static_cast<uint64_t>(pix.PartitionLength.QuadPart) / sectorSize;
+    std::memcpy(hdDp.signature, &pix.Gpt.PartitionId, 16);
+    hdDp.mbrType = 0x02;
+    hdDp.sigType = 0x02;
+
+    const std::wstring efiRelPath = L"\\EFI\\AntiRAT_Rescue\\bootmgfw.efi";
+    uint16_t fpBytes = static_cast<uint16_t>((efiRelPath.size() + 1) * sizeof(wchar_t));
+    uint16_t fpNodeLen = static_cast<uint16_t>(4 + fpBytes);
+
+    std::vector<uint8_t> dpBuf;
+    dpBuf.insert(dpBuf.end(), reinterpret_cast<const uint8_t*>(&hdDp),
+                 reinterpret_cast<const uint8_t*>(&hdDp) + sizeof(hdDp));
+    uint8_t fpHdr[4] = {0x04, 0x04, static_cast<uint8_t>(fpNodeLen & 0xFF), static_cast<uint8_t>(fpNodeLen >> 8)};
+    dpBuf.insert(dpBuf.end(), fpHdr, fpHdr + 4);
+    dpBuf.insert(dpBuf.end(), reinterpret_cast<const uint8_t*>(efiRelPath.c_str()),
+                 reinterpret_cast<const uint8_t*>(efiRelPath.c_str()) + fpBytes);
+    uint8_t endNode[4] = {0x7F, 0xFF, 0x04, 0x00};
+    dpBuf.insert(dpBuf.end(), endNode, endNode + 4);
+
+    const std::wstring desc = L"AntiRAT Rescue";
+    uint32_t attrs = 1;
+    uint16_t dpLen = static_cast<uint16_t>(dpBuf.size());
+
+    std::vector<uint8_t> loadOpt;
+    loadOpt.insert(loadOpt.end(), reinterpret_cast<const uint8_t*>(&attrs),
+                   reinterpret_cast<const uint8_t*>(&attrs) + 4);
+    loadOpt.insert(loadOpt.end(), reinterpret_cast<const uint8_t*>(&dpLen),
+                   reinterpret_cast<const uint8_t*>(&dpLen) + 2);
+    loadOpt.insert(loadOpt.end(), reinterpret_cast<const uint8_t*>(desc.c_str()),
+                   reinterpret_cast<const uint8_t*>(desc.c_str()) + (desc.size() + 1) * sizeof(wchar_t));
+    loadOpt.insert(loadOpt.end(), dpBuf.begin(), dpBuf.end());
+
+    wchar_t slotName[16]{};
+    wsprintfW(slotName, L"Boot%04X", kRescueBootSlot);
+    if (!SetFirmwareEnvironmentVariableW(slotName, kEfiGlobalGuid, loadOpt.data(), static_cast<DWORD>(loadOpt.size()))) {
+        return false;
+    }
+    uint16_t nextId = kRescueBootSlot;
+    if (!SetFirmwareEnvironmentVariableW(L"BootNext", kEfiGlobalGuid, &nextId, sizeof(nextId))) {
+        SetFirmwareEnvironmentVariableW(slotName, kEfiGlobalGuid, nullptr, 0);
+        return false;
+    }
+
+    outLogs.push_back("[+] Настроен одноразовый обход UEFI NVRAM BootNext -> \\EFI\\AntiRAT_Rescue\\bootmgfw.efi (в обход заражённого ESP и с поддержкой Secure Boot)");
+    return true;
+}
+
 void CleanupBootRepairArtifacts() {
     if (!IsProcessElevated()) return;
+    ClearUefiRescueBootOption();
+    std::wstring espRoot = FindEspVolumeRoot();
+    if (!espRoot.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(espRoot) / L"EFI" / L"AntiRAT_Rescue", ec);
+    }
     std::filesystem::path repairDir = L"C:\\ProgramData\\AntiRAT\\BootRepair";
-    std::filesystem::path wimCopy = repairDir / L"antirat_winre.wim";
     std::error_code ec;
-    if (std::filesystem::exists(wimCopy, ec)) {
-        std::filesystem::remove(wimCopy, ec);
+    for (const wchar_t* fname : {L"antirat_winre.wim", L"boot.sdi"}) {
+        std::filesystem::path fp = repairDir / fname;
+        if (std::filesystem::exists(fp, ec)) {
+            std::filesystem::remove(fp, ec);
+        }
     }
     std::wstring bcdedit = GetSystem32File(L"bcdedit.exe");
     if (!bcdedit.empty() && std::filesystem::exists(bcdedit)) {
@@ -398,6 +736,22 @@ void BootkitScanner::CheckCodeIntegrityAndSecureBoot(std::vector<Finding>& out, 
         }
         RegCloseKey(hSb);
     }
+
+    if (st.secure_boot_enabled && IsProcessElevated()) {
+        bool dbxReadOk = false;
+        bool hasProdPca2011 = ReadUefiDbxHasProdPca2011(dbxReadOk);
+        if (dbxReadOk && !hasProdPca2011) {
+            Finding f;
+            f.category = Category::BOOTKIT_INTEGRITY;
+            f.severity = Severity::HIGH;
+            f.family = "SecureBoot.CVE_2022_21894_BatonDrop";
+            f.target = "UEFI dbx (Windows Production PCA 2011)";
+            f.reason = "В списке отзыва UEFI dbx не отозван устаревший сертификат Windows Production PCA 2011 (риск обхода Secure Boot буткитами BlackLotus/BlackX по CVE-2022-21894)";
+            f.boot_reboot_needed = true;
+            f.boot_repair_action = L"apply_dbx_batondrop_fix";
+            out.push_back(std::move(f));
+        }
+    }
 }
 
 void BootkitScanner::CheckTpmMeasuredBoot(std::vector<Finding>& out, BootBaselineStatus& st) const {
@@ -417,6 +771,7 @@ void BootkitScanner::CheckTpmMeasuredBoot(std::vector<Finding>& out, BootBaselin
     auto pGetLog = reinterpret_cast<FnTbsLog>(reinterpret_cast<void*>(GetProcAddress(hTbs, "Tbsi_Get_TCG_Log")));
     auto pClose  = reinterpret_cast<FnTbsClose>(reinterpret_cast<void*>(GetProcAddress(hTbs, "Tbsip_Context_Close")));
 
+    std::vector<uint8_t> logBuf;
     if (pCreate && pGetLog && pClose) {
         TbsCtxParams2 params{2, 0x06};
         void* hCtx = nullptr;
@@ -424,17 +779,144 @@ void BootkitScanner::CheckTpmMeasuredBoot(std::vector<Finding>& out, BootBaselin
             uint32_t logSz = 0;
             pGetLog(hCtx, nullptr, &logSz);
             if (logSz > 64 && logSz <= 2 * 1024 * 1024) {
-                std::vector<uint8_t> logBuf(logSz);
+                logBuf.resize(logSz);
                 if (pGetLog(hCtx, logBuf.data(), &logSz) == 0 && logSz > 64) {
+                    logBuf.resize(logSz);
                     st.tpm_available = true;
                     st.tpm_boot_digest = Sha256Bytes(logBuf.data(), std::min<size_t>(logSz, 256 * 1024));
+                } else {
+                    logBuf.clear();
                 }
             }
             pClose(hCtx);
         }
     }
     FreeLibrary(hTbs);
-    (void)out;
+
+    if (logBuf.size() < 64) return;
+    uint32_t ev0Type = 0, ev0Sz = 0;
+    std::memcpy(&ev0Type, logBuf.data() + 4, 4);
+    std::memcpy(&ev0Sz, logBuf.data() + 28, 4);
+    size_t pos = 32ULL + ev0Sz;
+    if (ev0Type != 3 || ev0Sz < 28 || pos > logBuf.size()) return;
+    if (std::memcmp(logBuf.data() + 32, "Spec ID Event03", 15) != 0) return;
+
+    struct AlgSz {
+        uint16_t id;
+        uint16_t dsz;
+    };
+    std::vector<AlgSz> algs;
+    uint32_t numAlgs = 0;
+    std::memcpy(&numAlgs, logBuf.data() + 32 + 24, 4);
+    size_t apos = 32 + 28;
+    for (uint32_t i = 0; i < numAlgs && apos + 4 <= pos; ++i) {
+        AlgSz a{};
+        std::memcpy(&a.id, logBuf.data() + apos, 2);
+        std::memcpy(&a.dsz, logBuf.data() + apos + 2, 2);
+        algs.push_back(a);
+        apos += 4;
+    }
+    auto algLen = [&](uint16_t id) -> uint16_t {
+        for (const auto& a : algs) {
+            if (a.id == id) return a.dsz;
+        }
+        if (id == 0x0004) return 20;
+        if (id == 0x000B) return 32;
+        if (id == 0x000C) return 48;
+        if (id == 0x000D) return 64;
+        return 0;
+    };
+
+    int bootmgfwLoads = 0;
+    bool seenWindowsOrFallbackLoader = false;
+    bool filelessEfiAfterBootmgr = false;
+
+    while (pos + 12 <= logBuf.size()) {
+        uint32_t pcrIdx = 0, evType = 0, dCount = 0;
+        std::memcpy(&pcrIdx, logBuf.data() + pos, 4);
+        std::memcpy(&evType, logBuf.data() + pos + 4, 4);
+        std::memcpy(&dCount, logBuf.data() + pos + 8, 4);
+        if (dCount > 16) break;
+
+        size_t cur = pos + 12;
+        std::string sha256Hex;
+        bool corrupt = false;
+        for (uint32_t c = 0; c < dCount; ++c) {
+            if (cur + 2 > logBuf.size()) {
+                corrupt = true;
+                break;
+            }
+            uint16_t aid = 0;
+            std::memcpy(&aid, logBuf.data() + cur, 2);
+            cur += 2;
+            uint16_t dsz = algLen(aid);
+            if (dsz == 0 || cur + dsz > logBuf.size()) {
+                corrupt = true;
+                break;
+            }
+            if (aid == 0x000B) {
+                sha256Hex = BytesToHexLower(logBuf.data() + cur, dsz);
+            }
+            cur += dsz;
+        }
+        if (corrupt || cur + 4 > logBuf.size()) break;
+
+        uint32_t eLen = 0;
+        std::memcpy(&eLen, logBuf.data() + cur, 4);
+        cur += 4;
+        if (cur + eLen > logBuf.size()) break;
+
+        if (pcrIdx == 4 && evType == 0x80000003u) {
+            std::string pathLow;
+            for (size_t k = 0; k + 1 < eLen; k += 2) {
+                uint8_t lo = logBuf[cur + k];
+                uint8_t hi = logBuf[cur + k + 1];
+                if (hi == 0 && lo >= 32 && lo < 127) {
+                    char ch = static_cast<char>(lo);
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+                    pathLow.push_back(ch);
+                }
+            }
+            if (pathLow.find("bootmgfw.efi") != std::string::npos) {
+                ++bootmgfwLoads;
+                seenWindowsOrFallbackLoader = true;
+                if (!sha256Hex.empty()) {
+                    st.pcr4_bootmgfw_auth_digests.push_back(sha256Hex);
+                }
+            } else if (pathLow.find("bootx64.efi") != std::string::npos ||
+                       pathLow.find("bootia32.efi") != std::string::npos) {
+                seenWindowsOrFallbackLoader = true;
+            } else if (seenWindowsOrFallbackLoader &&
+                       pathLow.find(".efi") == std::string::npos &&
+                       pathLow.find("\\efi\\") == std::string::npos) {
+                filelessEfiAfterBootmgr = true;
+            }
+        }
+        pos = cur + eLen;
+    }
+
+    if (bootmgfwLoads >= 2) {
+        Finding f;
+        f.category = Category::BOOTKIT_INTEGRITY;
+        f.severity = Severity::CRITICAL;
+        f.family = "Bootkit.TPM.DuplicateBootmgfwLoad";
+        f.target = "TPM PCR[4] EV_EFI_BOOT_SERVICES_APPLICATION";
+        f.reason = "В аппаратном журнале TPM PCR[4] зафиксирована повторная цепная загрузка bootmgfw.efi (характерно для самооткатывающегося гипервизорного UEFI-буткита)";
+        f.boot_reboot_needed = true;
+        f.boot_repair_action = L"winre_boot_repair";
+        out.push_back(std::move(f));
+    }
+    if (filelessEfiAfterBootmgr) {
+        Finding f;
+        f.category = Category::BOOTKIT_INTEGRITY;
+        f.severity = Severity::CRITICAL;
+        f.family = "Bootkit.TPM.FilelessUefiPayload";
+        f.target = "TPM PCR[4] MemoryMapped EFI LoadImage";
+        f.reason = "В аппаратном журнале TPM PCR[4] после старта загрузчика зафиксирован безфайловый EFI-образ из памяти";
+        f.boot_reboot_needed = true;
+        f.boot_repair_action = L"winre_boot_repair";
+        out.push_back(std::move(f));
+    }
 }
 
 void BootkitScanner::CheckBcdIntegrity(std::vector<Finding>& out) const {
@@ -523,40 +1005,99 @@ void BootkitScanner::CheckEspEfiBinaries(std::vector<Finding>& out, BootBaseline
     }
     if (std::filesystem::exists(espBootMgfw)) {
         st.esp_bootmgfw_sha256 = Sha256File(espBootMgfw);
+        st.esp_bootmgfw_auth_sha256 = ComputePeAuthenticodeSha256(espBootMgfw);
         TrustStatus tr = VerifyFileTrust(espBootMgfw.wstring());
+        bool isLegacyShim = false;
+        HasUefiCaEmbeddedSignature(espBootMgfw, &isLegacyShim);
         bool winTrusted = std::filesystem::exists(winBootMgfw) && VerifyFileTrust(winBootMgfw.wstring()) == TrustStatus::TRUSTED_MICROSOFT;
         if (tr == TrustStatus::UNSIGNED || tr == TrustStatus::INVALID_SIGNATURE) {
+            if (isLegacyShim) {
+                Finding f;
+                f.category = Category::BOOTKIT_INTEGRITY;
+                f.severity = Severity::CRITICAL;
+                f.family = "Bootkit.ESP.VulnerableShim";
+                f.target = WideToUtf8(espBootMgfw.wstring());
+                f.reason = "Подмена bootmgfw.efi на устаревший сторонний UEFI-шим (вектор обхода Secure Boot уровня hyper-reV/BlackLotus)";
+                f.boot_reboot_needed = true;
+                f.boot_repair_action = L"restore_esp_bootmgfw";
+                out.push_back(std::move(f));
+            } else {
+                Finding f;
+                f.category = Category::BOOTKIT_INTEGRITY;
+                f.severity = Severity::CRITICAL;
+                f.family = "Bootkit.ESP.BootmgfwTampered";
+                f.target = WideToUtf8(espBootMgfw.wstring());
+                f.reason = "Нарушена цифровая подпись системного загрузчика bootmgfw.efi на разделе ESP";
+                f.boot_reboot_needed = true;
+                f.boot_repair_action = L"restore_esp_bootmgfw";
+                out.push_back(std::move(f));
+            }
+        } else if (isLegacyShim) {
             Finding f;
             f.category = Category::BOOTKIT_INTEGRITY;
             f.severity = Severity::CRITICAL;
-            f.family = "Bootkit.ESP.BootmgfwTampered";
+            f.family = "Bootkit.ESP.VulnerableShim";
             f.target = WideToUtf8(espBootMgfw.wstring());
-            f.reason = "Нарушена цифровая подпись системного загрузчика bootmgfw.efi на разделе ESP";
+            f.reason = "Подмена bootmgfw.efi на устаревший сторонний UEFI-шим (подпись UEFI Driver Publisher при размере <500 КБ)";
             f.boot_reboot_needed = true;
             f.boot_repair_action = L"restore_esp_bootmgfw";
             out.push_back(std::move(f));
         } else if (winTrusted && !st.win_bootmgfw_sha256.empty() && !st.esp_bootmgfw_sha256.empty() &&
                    st.win_bootmgfw_sha256 != st.esp_bootmgfw_sha256) {
+            uint64_t winVer = 0, espVer = 0;
+            bool isDowngrade = GetPeFileVersion64(winBootMgfw, winVer) &&
+                               GetPeFileVersion64(espBootMgfw, espVer) &&
+                               espVer < winVer;
             Finding f;
             f.category = Category::BOOTKIT_INTEGRITY;
-            f.severity = Severity::HIGH;
-            f.family = "Bootkit.ESP.BootmgfwMismatch";
+            f.severity = isDowngrade ? Severity::CRITICAL : Severity::HIGH;
+            f.family = isDowngrade ? "Bootkit.ESP.DowngradedBootmgfw" : "Bootkit.ESP.BootmgfwMismatch";
             f.target = WideToUtf8(espBootMgfw.wstring());
-            f.reason = "Хеш bootmgfw.efi на разделе ESP отличается от эталонного в C:\\Windows\\Boot\\EFI";
+            f.reason = isDowngrade
+                ? "На ESP обнаружен откат bootmgfw.efi на более старую подписанную сборку (атака даунгрейда уровня Baton Drop / BlackX)"
+                : "Хеш bootmgfw.efi на разделе ESP отличается от эталонного в C:\\Windows\\Boot\\EFI";
             f.boot_reboot_needed = true;
             f.boot_repair_action = L"restore_esp_bootmgfw";
             out.push_back(std::move(f));
         }
     }
 
-    for (const auto& sub : {L"EFI\\Microsoft\\Boot", L"EFI\\Boot"}) {
-        std::filesystem::path dir = std::filesystem::path(espRoot) / sub;
-        std::error_code ec;
-        if (!std::filesystem::exists(dir, ec)) continue;
-        bool isFallbackBootDir = (std::wstring(sub) == L"EFI\\Boot");
-        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            if (ToLowerW(entry.path().extension().wstring()) != L".efi") continue;
+    std::filesystem::path efiRootDir = std::filesystem::path(espRoot) / L"EFI";
+    std::error_code efiEc;
+    if (!std::filesystem::exists(efiRootDir, efiEc)) return;
+
+    std::set<std::wstring> scannedFiles;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             efiRootDir, std::filesystem::directory_options::skip_permission_denied, efiEc)) {
+        if (!entry.is_regular_file(efiEc)) continue;
+        std::wstring fullLow = ToLowerW(entry.path().wstring());
+        if (fullLow.find(L"\\efi\\antirat_rescue\\") != std::wstring::npos) continue;
+        if (!scannedFiles.insert(fullLow).second) continue;
+
+        std::wstring fnLow = ToLowerW(entry.path().filename().wstring());
+        std::wstring extLow = ToLowerW(entry.path().extension().wstring());
+        bool isFallbackBootDir = (fullLow.find(L"\\efi\\boot\\") != std::wstring::npos);
+        bool inMsOrBoot = (fullLow.find(L"\\efi\\microsoft\\") != std::wstring::npos || isFallbackBootDir);
+
+        if ((inMsOrBoot && extLow == L".dll") ||
+            fnLow == L"cloak.dat" || fnLow == L"cloak64.dat" ||
+            fnLow == L"bootmgfw.original.efi" || fnLow == L"bootx64.original.efi" ||
+            fnLow == L"backmgfw.efi" ||
+            IsAlrmEncryptedContainer(entry.path())) {
+            Finding f;
+            f.category = Category::BOOTKIT_INTEGRITY;
+            f.severity = Severity::CRITICAL;
+            f.family = "Bootkit.ESP.PayloadArtifact";
+            f.target = WideToUtf8(entry.path().wstring());
+            f.reason = "На загрузочном разделе ESP обнаружен нештатный контейнер или модуль гипервизорного буткита";
+            f.file_path = entry.path().wstring();
+            f.boot_reboot_needed = true;
+            f.boot_repair_action = L"winre_boot_repair";
+            out.push_back(std::move(f));
+            continue;
+        }
+
+        if (extLow == L".efi" || extLow == L".bin" || extLow == L".sys" || extLow == L".dll") {
             auto hits = yara_.ScanFile(entry.path(), 16);
             if (!hits.empty()) {
                 Finding f;
@@ -564,34 +1105,39 @@ void BootkitScanner::CheckEspEfiBinaries(std::vector<Finding>& out, BootBaseline
                 f.severity = Severity::CRITICAL;
                 f.family = hits[0].threat_name;
                 f.target = WideToUtf8(entry.path().wstring());
-                f.reason = "В EFI-модуле на разделе ESP обнаружена сигнатура буткита (" + hits[0].rule_name + ")";
+                f.reason = "В модуле на разделе ESP обнаружена сигнатура буткита (" + hits[0].rule_name + ")";
                 f.file_path = entry.path().wstring();
                 f.boot_reboot_needed = true;
+                f.boot_repair_action = L"winre_boot_repair";
                 out.push_back(std::move(f));
                 continue;
             }
-            TrustStatus tr = VerifyFileTrust(entry.path().wstring());
-            if (tr == TrustStatus::UNSIGNED || tr == TrustStatus::INVALID_SIGNATURE) {
-                if (isFallbackBootDir && HasUefiCaEmbeddedSignature(entry.path())) {
-                    continue;
-                }
-                Finding f;
-                f.category = Category::BOOTKIT_INTEGRITY;
-                f.severity = Severity::CRITICAL;
-                f.family = "Bootkit.ESP.UnsignedEfi";
-                f.target = WideToUtf8(entry.path().wstring());
-                f.reason = "В загрузочной области ESP обнаружен неподписанный EFI-модуль";
-                f.file_path = entry.path().wstring();
-                f.boot_reboot_needed = true;
-                out.push_back(std::move(f));
+        }
+
+        if (extLow != L".efi") continue;
+        TrustStatus tr = VerifyFileTrust(entry.path().wstring());
+        if (tr == TrustStatus::UNSIGNED || tr == TrustStatus::INVALID_SIGNATURE) {
+            if (HasUefiCaEmbeddedSignature(entry.path())) {
+                continue;
             }
+            Finding f;
+            f.category = Category::BOOTKIT_INTEGRITY;
+            f.severity = Severity::CRITICAL;
+            f.family = "Bootkit.ESP.UnsignedEfi";
+            f.target = WideToUtf8(entry.path().wstring());
+            f.reason = "В загрузочной области ESP обнаружен неподписанный EFI-модуль";
+            f.file_path = entry.path().wstring();
+            f.boot_reboot_needed = true;
+            f.boot_repair_action = L"winre_boot_repair";
+            out.push_back(std::move(f));
         }
     }
 }
 
 void BootkitScanner::CheckMbrLba0(std::vector<Finding>& out) const {
     if (!IsProcessElevated()) return;
-    HANDLE hDisk = CreateFileW(L"\\\\.\\PhysicalDrive0", GENERIC_READ,
+    const std::wstring pd0 = XOR_W(L"\\\\.\\PhysicalDrive0");
+    HANDLE hDisk = CreateFileW(pd0.c_str(), GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, 0, nullptr);
     if (hDisk == INVALID_HANDLE_VALUE) return;
@@ -633,6 +1179,35 @@ void BootkitScanner::CheckMbrLba0(std::vector<Finding>& out) const {
                 out.push_back(std::move(f));
             }
         }
+    } else if (partType != 0) {
+        std::string mbrStr(reinterpret_cast<const char*>(mbr), 440);
+        std::string mbrLow = ToLowerA(mbrStr);
+        bool stdBoot = (mbrLow.find("invalid partition table") != std::string::npos ||
+                        mbrLow.find("error loading operating system") != std::string::npos ||
+                        mbrLow.find("grub") != std::string::npos ||
+                        mbrLow.find("syslinux") != std::string::npos ||
+                        mbrLow.find("veracrypt") != std::string::npos ||
+                        mbrLow.find("truecrypt") != std::string::npos);
+        if (!stdBoot) {
+            static const char* kMbrLockerHints[] = {
+                "blocked", "locked", "unlock", "password", "enter key", "petya",
+                "bitcoin", "pay ", "telegram", "decrypt", "pin:"
+            };
+            for (const char* hint : kMbrLockerHints) {
+                if (mbrLow.find(hint) != std::string::npos) {
+                    Finding f;
+                    f.category = Category::BOOTKIT_INTEGRITY;
+                    f.severity = Severity::CRITICAL;
+                    f.family = "Winlocker.MBR.CustomBootcode";
+                    f.target = "\\\\.\\PhysicalDrive0 (LBA 0 MBR)";
+                    f.reason = std::string("В загрузочном секторе LBA 0 обнаружен MBR-винлокер (маркер: ") + hint + ")";
+                    f.boot_reboot_needed = true;
+                    f.boot_repair_action = L"winre_boot_repair";
+                    out.push_back(std::move(f));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -641,6 +1216,38 @@ void BootkitScanner::CheckKernelDriversAndByovd(std::vector<Finding>& out) const
         L"iqvw64e.sys", L"rtcore64.sys", L"dbutil_2_3.sys", L"gdrv.sys",
         L"ene.sys", L"zam64.sys", L"aswarpot.sys", L"asrdrv106.sys"
     };
+    static const wchar_t* byovdDeviceSymlinks[] = {
+        L"RTCore64", L"RTCore32", L"DBUtil_2_3", L"DBUtilDrv2", L"GIO", L"GDrv",
+        L"EneIo", L"EneTechIo", L"WinRing0_1_2_0", L"ZAM", L"AswArPot",
+        L"AsrDrv106", L"AsrDrv104", L"AsUpIO", L"MsIo", L"Nal", L"iqvw64e"
+    };
+
+    std::vector<wchar_t> dosBuf(65536);
+    DWORD dosLen = 0;
+    while ((dosLen = QueryDosDeviceW(nullptr, dosBuf.data(), static_cast<DWORD>(dosBuf.size()))) == 0 &&
+           GetLastError() == ERROR_INSUFFICIENT_BUFFER && dosBuf.size() < 1024 * 1024) {
+        dosBuf.resize(dosBuf.size() * 2);
+    }
+    if (dosLen > 0) {
+        const wchar_t* cur = dosBuf.data();
+        while (*cur) {
+            for (const wchar_t* badDev : byovdDeviceSymlinks) {
+                if (_wcsicmp(cur, badDev) == 0) {
+                    Finding f;
+                    f.category = Category::BOOTKIT_INTEGRITY;
+                    f.severity = Severity::HIGH;
+                    f.family = "Bootkit.Driver.BYOVD_Device";
+                    f.target = "\\\\.\\" + WideToUtf8(cur);
+                    f.reason = "Обнаружено активное ядерное устройство уязвимого BYOVD-драйвера (" + WideToUtf8(cur) + "), возможно переименованного на диске";
+                    f.boot_reboot_needed = true;
+                    f.boot_repair_action = L"winre_boot_repair";
+                    out.push_back(std::move(f));
+                    break;
+                }
+            }
+            cur += wcslen(cur) + 1;
+        }
+    }
 
     std::set<std::wstring> reportedFiles;
     LPVOID drivers[1024]{};
@@ -652,8 +1259,9 @@ void BootkitScanner::CheckKernelDriversAndByovd(std::vector<Finding>& out) const
             if (GetDeviceDriverFileNameW(drivers[i], pathBuf, MAX_PATH * 2) == 0) continue;
             std::wstring norm = NormalizeDriverImagePath(pathBuf);
             if (norm.empty()) continue;
+            std::wstring normLow = ToLowerW(norm);
             std::wstring fname = ToLowerW(std::filesystem::path(norm).filename().wstring());
-            if (byovdDrivers.count(fname) > 0 && reportedFiles.insert(ToLowerW(norm)).second) {
+            if (byovdDrivers.count(fname) > 0 && reportedFiles.insert(normLow).second) {
                 Finding f;
                 f.category = Category::BOOTKIT_INTEGRITY;
                 f.severity = Severity::HIGH;
@@ -663,6 +1271,23 @@ void BootkitScanner::CheckKernelDriversAndByovd(std::vector<Finding>& out) const
                 f.file_path = norm;
                 f.boot_reboot_needed = true;
                 out.push_back(std::move(f));
+            } else if (normLow.find(L"\\windows\\system32\\drivers\\") == std::wstring::npos &&
+                       std::filesystem::exists(norm)) {
+                std::string mk;
+                if (VerifyFileTrust(norm) != TrustStatus::TRUSTED_MICROSOFT &&
+                    HasByovdInternalMarkers(norm, mk) &&
+                    reportedFiles.insert(normLow).second) {
+                    Finding f;
+                    f.category = Category::BOOTKIT_INTEGRITY;
+                    f.severity = Severity::HIGH;
+                    f.family = "Bootkit.Driver.BYOVD_Renamed";
+                    f.target = WideToUtf8(norm);
+                    f.reason = "Обнаружен переименованный уязвимый BYOVD-драйвер в ядре (маркер: " + mk + ")";
+                    f.file_path = norm;
+                    f.boot_reboot_needed = true;
+                    f.boot_repair_action = L"winre_boot_repair";
+                    out.push_back(std::move(f));
+                }
             }
         }
     }
@@ -688,7 +1313,7 @@ void BootkitScanner::CheckKernelDriversAndByovd(std::vector<Finding>& out) const
         tsz = sizeof(DWORD);
         RegQueryValueExW(hS, L"Start", nullptr, nullptr, reinterpret_cast<LPBYTE>(&startType), &tsz);
 
-        if ((svcType == 1 || svcType == 2) && startType <= 2) {
+        if ((svcType == 1 || svcType == 2) && startType <= 3) {
             wchar_t imgBuf[1024]{};
             DWORD isz = sizeof(imgBuf) - sizeof(wchar_t), tp = 0;
             if (RegQueryValueExW(hS, L"ImagePath", nullptr, &tp, reinterpret_cast<LPBYTE>(imgBuf), &isz) == ERROR_SUCCESS &&
@@ -702,24 +1327,44 @@ void BootkitScanner::CheckKernelDriversAndByovd(std::vector<Finding>& out) const
                     f.severity = Severity::HIGH;
                     f.family = "Bootkit.Driver.BYOVD";
                     f.target = "Driver " + WideToUtf8(sname) + " -> " + WideToUtf8(drvPath);
-                    f.reason = "В автозапуске драйверов зарегистрирован уязвимый BYOVD-модуль (" + WideToUtf8(fname) + ")";
+                    f.reason = "В системе зарегистрирован уязвимый BYOVD-модуль (" + WideToUtf8(fname) + ")";
                     f.service_name = sname;
                     f.file_path = drvPath;
                     f.boot_reboot_needed = true;
                     out.push_back(std::move(f));
-                } else if (IsUserWritableSuspiciousPath(drvPath) && std::filesystem::exists(drvPath)) {
-                    TrustStatus tr = VerifyFileTrust(drvPath);
-                    if (tr == TrustStatus::UNSIGNED || tr == TrustStatus::INVALID_SIGNATURE) {
+                } else if (std::filesystem::exists(drvPath)) {
+                    std::string mk;
+                    if (drvLow.find(L"\\windows\\system32\\drivers\\") == std::wstring::npos &&
+                        VerifyFileTrust(drvPath) != TrustStatus::TRUSTED_MICROSOFT &&
+                        HasByovdInternalMarkers(drvPath, mk) &&
+                        reportedFiles.insert(drvLow).second) {
                         Finding f;
                         f.category = Category::BOOTKIT_INTEGRITY;
-                        f.severity = Severity::CRITICAL;
-                        f.family = "Bootkit.Driver.UntrustedKernelDriver";
+                        f.severity = Severity::HIGH;
+                        f.family = "Bootkit.Driver.BYOVD_Renamed";
                         f.target = "Driver " + WideToUtf8(sname) + " -> " + WideToUtf8(drvPath);
-                        f.reason = "Неподписанный ядерный драйвер в пользовательской директории";
+                        f.reason = "Зарегистрирован переименованный уязвимый BYOVD-драйвер (маркер: " + mk + ")";
                         f.service_name = sname;
                         f.file_path = drvPath;
                         f.boot_reboot_needed = true;
+                        f.boot_repair_action = L"winre_boot_repair";
                         out.push_back(std::move(f));
+                    } else if (IsUserWritableSuspiciousPath(drvPath) &&
+                               (startType <= 2 || VerifyFileTrust(drvPath) == TrustStatus::UNSIGNED ||
+                                VerifyFileTrust(drvPath) == TrustStatus::INVALID_SIGNATURE)) {
+                        TrustStatus tr = VerifyFileTrust(drvPath);
+                        if (tr == TrustStatus::UNSIGNED || tr == TrustStatus::INVALID_SIGNATURE) {
+                            Finding f;
+                            f.category = Category::BOOTKIT_INTEGRITY;
+                            f.severity = Severity::CRITICAL;
+                            f.family = "Bootkit.Driver.UntrustedKernelDriver";
+                            f.target = "Driver " + WideToUtf8(sname) + " -> " + WideToUtf8(drvPath);
+                            f.reason = "Неподписанный ядерный драйвер в пользовательской директории";
+                            f.service_name = sname;
+                            f.file_path = drvPath;
+                            f.boot_reboot_needed = true;
+                            out.push_back(std::move(f));
+                        }
                     }
                 }
             }
@@ -820,6 +1465,7 @@ bool BootkitScanner::RemediateWithReboot(const std::vector<Finding>& findings,
     bool anyOk = false;
     bool needBcdReset = false;
     bool needEspRestore = false;
+    bool needDbxBatonDropPatch = false;
     bool needWinRe = force_winre_once;
 
     for (const auto& f : findings) {
@@ -845,7 +1491,36 @@ bool BootkitScanner::RemediateWithReboot(const std::vector<Finding>& findings,
         }
         if (f.boot_repair_action == L"bcd_restore_integrity") needBcdReset = true;
         if (f.boot_repair_action == L"restore_esp_bootmgfw") needEspRestore = true;
+        if (f.boot_repair_action == L"apply_dbx_batondrop_fix") needDbxBatonDropPatch = true;
         if (f.boot_repair_action == L"winre_boot_repair") needWinRe = true;
+    }
+
+    if (needDbxBatonDropPatch) {
+        HKEY hSb = nullptr;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot",
+                            0, nullptr, 0, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY,
+                            nullptr, &hSb, nullptr) == ERROR_SUCCESS && hSb) {
+            DWORD curVal = 0, csz = sizeof(curVal), ctp = 0;
+            if (RegQueryValueExW(hSb, L"AvailableUpdates", nullptr, &ctp, reinterpret_cast<LPBYTE>(&curVal), &csz) != ERROR_SUCCESS || ctp != REG_DWORD) {
+                curVal = 0;
+            }
+            DWORD nextVal = curVal | 0x5944u;
+            if (RegSetValueExW(hSb, L"AvailableUpdates", 0, REG_DWORD,
+                               reinterpret_cast<const BYTE*>(&nextVal), sizeof(nextVal)) == ERROR_SUCCESS) {
+                anyOk = true;
+                out_logs.push_back("[+] Выставлен SecureBoot AvailableUpdates=0x5944 (отзыв Windows Production PCA 2011)");
+            }
+            RegCloseKey(hSb);
+        }
+        std::wstring schtasks = GetSystem32File(L"schtasks.exe");
+        if (!schtasks.empty() && std::filesystem::exists(schtasks)) {
+            std::string stOut;
+            DWORD stRc = 1;
+            if (RunSystem32CmdCapture(schtasks, L"/Run /TN \"\\Microsoft\\Windows\\PI\\Secure-Boot-Update\"", stOut, stRc, 8000) && stRc == 0) {
+                anyOk = true;
+                out_logs.push_back("[+] Запущена системная задача \\Microsoft\\Windows\\PI\\Secure-Boot-Update (применится при перезагрузке)");
+            }
+        }
     }
 
     std::wstring bcdedit = GetSystem32File(L"bcdedit.exe");
@@ -887,6 +1562,9 @@ bool BootkitScanner::RemediateWithReboot(const std::vector<Finding>& findings,
             if (CopyFileExW(winBootMgfw.c_str(), espBootMgfw.c_str(), nullptr, nullptr, nullptr, 0)) {
                 out_logs.push_back("[+] Эталонный Microsoft bootmgfw.efi восстановлен на разделе ESP");
                 anyOk = true;
+            } else {
+                out_logs.push_back("[*] Живая перезапись bootmgfw.efi заблокирована — эскалация в автономный UEFI BootNext -> WinRE");
+                needWinRe = true;
             }
         }
     }
@@ -946,23 +1624,42 @@ bool BootkitScanner::RemediateWithReboot(const std::vector<Finding>& findings,
                             cmdBody << "@echo off\r\n"
                                     << "bcdboot C:\\Windows /f ALL >nul 2>&1\r\n"
                                     << "bootrec /fixmbr >nul 2>&1\r\n";
-                            bool loadedOffline = false;
+                            bool loadedOfflineSys = false;
+                            bool needOfflineSoft = false;
                             for (const auto& f : findings) {
-                                if (f.category != Category::BOOTKIT_INTEGRITY) continue;
-                                if (!f.service_name.empty() && IsSafeBatchToken(f.service_name, true)) {
-                                    if (!loadedOffline) {
-                                        cmdBody << "reg load HKLM\\AR_OFFLINE C:\\Windows\\System32\\config\\SYSTEM >nul 2>&1\r\n";
-                                        loadedOffline = true;
+                                if (f.category == Category::BOOTKIT_INTEGRITY) {
+                                    if (!f.service_name.empty() && IsSafeBatchToken(f.service_name, true)) {
+                                        if (!loadedOfflineSys) {
+                                            cmdBody << "reg load HKLM\\AR_OFFLINE C:\\Windows\\System32\\config\\SYSTEM >nul 2>&1\r\n";
+                                            loadedOfflineSys = true;
+                                        }
+                                        cmdBody << "reg add \"HKLM\\AR_OFFLINE\\ControlSet001\\Services\\" << WideToUtf8(f.service_name)
+                                                << "\" /v Start /t REG_DWORD /d 4 /f >nul 2>&1\r\n";
                                     }
-                                    cmdBody << "reg add \"HKLM\\AR_OFFLINE\\ControlSet001\\Services\\" << WideToUtf8(f.service_name)
-                                            << "\" /v Start /t REG_DWORD /d 4 /f >nul 2>&1\r\n";
-                                }
-                                if (!f.file_path.empty() && IsSafeBatchToken(f.file_path, false)) {
-                                    cmdBody << "del /f /q \"" << WideToUtf8(f.file_path) << "\" >nul 2>&1\r\n";
+                                    if (!f.file_path.empty() && IsSafeBatchToken(f.file_path, false)) {
+                                        cmdBody << "del /f /q \"" << WideToUtf8(f.file_path) << "\" >nul 2>&1\r\n";
+                                    }
+                                } else if (f.category == Category::WINLOCKER_THREAT ||
+                                           f.category == Category::SYSTEM_POLICY_SABOTAGE ||
+                                           f.category == Category::REGISTRY_PERSIST) {
+                                    needOfflineSoft = true;
+                                    if (!f.file_path.empty() && IsSafeBatchToken(f.file_path, false)) {
+                                        cmdBody << "del /f /q \"" << WideToUtf8(f.file_path) << "\" >nul 2>&1\r\n";
+                                    }
                                 }
                             }
-                            if (loadedOffline) {
+                            if (loadedOfflineSys) {
                                 cmdBody << "reg unload HKLM\\AR_OFFLINE >nul 2>&1\r\n";
+                            }
+                            if (needOfflineSoft) {
+                                std::string regWinlogon = XOR_A("HKLM\\AR_SOFT\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon");
+                                std::string regPolSys = XOR_A("HKLM\\AR_SOFT\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+                                cmdBody << "reg load HKLM\\AR_SOFT C:\\Windows\\System32\\config\\SOFTWARE >nul 2>&1\r\n"
+                                        << "reg add \"" << regWinlogon << "\" /v Shell /t REG_SZ /d \"explorer.exe\" /f >nul 2>&1\r\n"
+                                        << "reg add \"" << regWinlogon << "\" /v Userinit /t REG_SZ /d \"C:\\Windows\\system32\\userinit.exe,\" /f >nul 2>&1\r\n"
+                                        << "reg delete \"" << regPolSys << "\" /v " << XOR_A("DisableTaskMgr") << " /f >nul 2>&1\r\n"
+                                        << "reg delete \"" << regPolSys << "\" /v " << XOR_A("DisableRegistryTools") << " /f >nul 2>&1\r\n"
+                                        << "reg unload HKLM\\AR_SOFT >nul 2>&1\r\n";
                             }
                             cmdBody << "wpeutil reboot\r\n";
 
@@ -976,6 +1673,14 @@ bool BootkitScanner::RemediateWithReboot(const std::vector<Finding>& findings,
                             std::filesystem::remove_all(mntDir, ec);
 
                             if (w1 && w2 && uRc == 0) {
+                                std::wstring espRoot = FindEspVolumeRoot();
+                                std::filesystem::path winBootMgfw = FindVerifiedMicrosoftBootmgfw();
+                                std::filesystem::path bootSdiSrc = FindVerifiedBootSdi();
+                                if (PrepareUefiBootNextRescue(espRoot, winBootMgfw, bootSdiSrc, out_logs)) {
+                                    winrePrepared = true;
+                                    anyOk = true;
+                                }
+
                                 std::string cOut;
                                 DWORD cRc = 1;
                                 if (RunSystem32CmdCapture(bcdedit, L"/create /d \"AntiRAT WinRE Repair\" /application osloader", cOut, cRc, 8000) && cRc == 0) {

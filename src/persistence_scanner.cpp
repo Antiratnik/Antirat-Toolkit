@@ -5,6 +5,7 @@
 #include <wbemidl.h>
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <regex>
 
 namespace antirat {
@@ -75,6 +76,7 @@ std::vector<Finding> PersistenceScanner::RunAll(bool deep_drop_scan) const {
     ScanStartupFolders(out);
     ScanRemovableUsbWorms(out);
     ScanNetshPrintLsaMonitors(out);
+    ScanActiveSetupDiscordAndShortcuts(out);
     ScanHostsFile(out);
     if (deep_drop_scan) {
         ScanDropDirectoriesYara(out);
@@ -389,7 +391,9 @@ void PersistenceScanner::ScanWinlogonAndIFEO(std::vector<Finding>& out) const {
 
     static const wchar_t* guardedTools[] = {
         L"taskmgr.exe", L"regedit.exe", L"cmd.exe", L"powershell.exe",
-        L"msconfig.exe", L"MsMpEng.exe", L"SecurityHealthSystray.exe", L"avp.exe"
+        L"msconfig.exe", L"MsMpEng.exe", L"SecurityHealthSystray.exe", L"avp.exe",
+        L"sethc.exe", L"utilman.exe", L"osk.exe", L"narrator.exe", L"magnify.exe",
+        L"antirat.exe", L"antirat_ui.exe", L"antirat_gui.exe"
     };
     const std::wstring ifeoBase = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\";
     for (const wchar_t* tool : guardedTools) {
@@ -413,6 +417,97 @@ void PersistenceScanner::ScanWinlogonAndIFEO(std::vector<Finding>& out) const {
             }
             RegCloseKey(hKey);
         }
+    }
+
+    HKEY hAe = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug",
+                      0, KEY_READ | KEY_WOW64_64KEY, &hAe) == ERROR_SUCCESS) {
+        wchar_t dbg[1024]{};
+        DWORD sz = sizeof(dbg) - sizeof(wchar_t), dtype = 0;
+        if (RegQueryValueExW(hAe, L"Debugger", nullptr, &dtype, reinterpret_cast<LPBYTE>(dbg), &sz) == ERROR_SUCCESS &&
+            (dtype == REG_SZ || dtype == REG_EXPAND_SZ) && dbg[0] != L'\0') {
+            std::wstring exe = ExtractExecutableFromCommandW(dbg);
+            std::wstring lowCmd = ToLowerW(dbg);
+            bool suspCmd = (lowCmd.find(L"powershell") != std::wstring::npos ||
+                            lowCmd.find(L"mshta") != std::wstring::npos ||
+                            lowCmd.find(L"wscript") != std::wstring::npos ||
+                            lowCmd.find(L"cscript") != std::wstring::npos);
+            if (suspCmd || (!exe.empty() && !IsVerifiedSystemBinary(exe) &&
+                            IsUserWritableSuspiciousPath(exe))) {
+                Finding f;
+                f.category = Category::REGISTRY_PERSIST;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.Persistence.AeDebugHijack";
+                f.target = "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug\\Debugger";
+                f.reason = "Перехват отладчика сбоев AeDebug: " + WideToUtf8(dbg);
+                f.reg_hive = L"HKLM";
+                f.reg_subkey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug";
+                f.reg_value = L"Debugger";
+                if (!exe.empty() && std::filesystem::exists(exe)) f.file_path = exe;
+                out.push_back(std::move(f));
+            }
+        }
+        RegCloseKey(hAe);
+    }
+
+    HKEY hSpe = nullptr;
+    const std::wstring speBase = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SilentProcessExit";
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, speBase.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &hSpe) == ERROR_SUCCESS) {
+        wchar_t subApp[256]{};
+        for (DWORD idx = 0;; ++idx) {
+            DWORD nlen = 256;
+            if (RegEnumKeyExW(hSpe, idx, subApp, &nlen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY hItem = nullptr;
+            if (RegOpenKeyExW(hSpe, subApp, 0, KEY_READ | KEY_WOW64_64KEY, &hItem) == ERROR_SUCCESS) {
+                wchar_t mon[1024]{};
+                DWORD msz = sizeof(mon) - sizeof(wchar_t), tp = 0;
+                if (RegQueryValueExW(hItem, L"MonitorProcess", nullptr, &tp, reinterpret_cast<LPBYTE>(mon), &msz) == ERROR_SUCCESS &&
+                    (tp == REG_SZ || tp == REG_EXPAND_SZ) && mon[0] != L'\0') {
+                    std::wstring exe = ExtractExecutableFromCommandW(mon);
+                    if (exe.empty() || !IsVerifiedSystemBinary(exe)) {
+                        Finding f;
+                        f.category = Category::REGISTRY_PERSIST;
+                        f.severity = Severity::HIGH;
+                        f.family = "RAT.Persistence.SilentProcessExit";
+                        f.target = "HKLM\\" + WideToUtf8(speBase) + "\\" + WideToUtf8(subApp) + "\\MonitorProcess";
+                        f.reason = "Автозапуск через SilentProcessExit при закрытии " + WideToUtf8(subApp) + ": " + WideToUtf8(mon);
+                        f.reg_hive = L"HKLM";
+                        f.reg_subkey = speBase + L"\\" + subApp;
+                        f.reg_value = L"MonitorProcess";
+                        f.reg_delete_entire_key = true;
+                        if (!exe.empty() && std::filesystem::exists(exe)) f.file_path = exe;
+                        out.push_back(std::move(f));
+                    }
+                }
+                RegCloseKey(hItem);
+            }
+        }
+        RegCloseKey(hSpe);
+    }
+
+    HKEY hDesk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_READ, &hDesk) == ERROR_SUCCESS) {
+        wchar_t scr[1024]{};
+        DWORD ssz = sizeof(scr) - sizeof(wchar_t), tp = 0;
+        if (RegQueryValueExW(hDesk, L"SCRNSAVE.EXE", nullptr, &tp, reinterpret_cast<LPBYTE>(scr), &ssz) == ERROR_SUCCESS &&
+            (tp == REG_SZ || tp == REG_EXPAND_SZ) && scr[0] != L'\0') {
+            std::wstring exe = ExtractExecutableFromCommandW(scr);
+            if (!exe.empty() && std::filesystem::exists(exe) &&
+                (IsUserWritableSuspiciousPath(exe) || !IsVerifiedSystemBinary(exe))) {
+                Finding f;
+                f.category = Category::REGISTRY_PERSIST;
+                f.severity = Severity::HIGH;
+                f.family = "RAT.Persistence.ScreensaverHijack";
+                f.target = "HKCU\\Control Panel\\Desktop\\SCRNSAVE.EXE";
+                f.reason = "Неподписанный файл в качестве заставки экрана SCRNSAVE.EXE: " + WideToUtf8(exe);
+                f.reg_hive = L"HKCU";
+                f.reg_subkey = L"Control Panel\\Desktop";
+                f.reg_value = L"SCRNSAVE.EXE";
+                f.file_path = exe;
+                out.push_back(std::move(f));
+            }
+        }
+        RegCloseKey(hDesk);
     }
 }
 
@@ -547,7 +642,7 @@ void PersistenceScanner::ScanWebRatAndLiberiumFootprints(std::vector<Finding>& o
 
     std::filesystem::path tempDir = ExpandEnvW(L"%TEMP%");
     if (std::filesystem::exists(tempDir, ec)) {
-        std::filesystem::path wrLog = tempDir / L"wruntime.log";
+        std::filesystem::path wrLog = tempDir / XOR_W(L"wruntime.log");
         bool hasWebRatLog = std::filesystem::exists(wrLog, ec);
         if (hasWebRatLog) {
             std::ifstream lf(wrLog);
@@ -569,7 +664,7 @@ void PersistenceScanner::ScanWebRatAndLiberiumFootprints(std::vector<Finding>& o
             bool matchArtifact = false;
             std::string artDesc;
 
-            if (fnLow == L"wrabe_active.json" || (fnLow.rfind(L"abe_payload", 0) == 0 && fnLow.ends_with(L".dll"))) {
+            if (fnLow == XOR_W(L"wrabe_active.json") || (fnLow.rfind(XOR_W(L"abe_payload"), 0) == 0 && fnLow.ends_with(L".dll"))) {
                 matchArtifact = true;
                 artDesc = "Модуль инжекта для обхода Chrome App-Bound Encryption (WebRAT v2.0.0)";
             } else if (fnLow.rfind(L"webr_", 0) == 0 && fnLow.ends_with(L"_astl")) {
@@ -1038,10 +1133,16 @@ void PersistenceScanner::ScanScheduledTasksXml(std::vector<Finding>& out) const 
 }
 
 void PersistenceScanner::ScanStartupFolders(std::vector<Finding>& out) const {
-    std::vector<std::filesystem::path> dirs = {
-        ExpandEnvW(L"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
-        ExpandEnvW(L"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup")
+    std::vector<std::filesystem::path> dirs;
+    std::set<std::wstring> seenDirs;
+    auto pushDir = [&](const std::filesystem::path& p) {
+        std::wstring low = ToLowerW(p.wstring());
+        if (seenDirs.insert(low).second) dirs.push_back(p);
     };
+    for (const auto& prof : EnumerateUserProfileDirs()) {
+        pushDir(prof / L"AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
+    }
+    pushDir(ExpandEnvW(L"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"));
 
     static const std::regex lnkMaliciousRx(
         R"((\\appdata\\local\\temp\\|\\appdata\\local\\microsoft\\windows\\explorer\\|powershell.*(-enc|downloadstring|iex)|mshta.*http))",
@@ -1149,182 +1250,195 @@ void PersistenceScanner::ScanRemovableUsbWorms(std::vector<Finding>& out) const 
     }
 }
 
-void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) const {
+namespace {
+
+void InspectNtfsAdsHelper(const YaraEngine& yara, const std::filesystem::path& filePath, std::vector<Finding>& out) {
+    DWORD fAttr = GetFileAttributesW(filePath.c_str());
+    if (fAttr == INVALID_FILE_ATTRIBUTES || (fAttr & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    WIN32_FIND_STREAM_DATA sdata{};
+    HANDLE hSt = FindFirstStreamW(filePath.c_str(), FindStreamInfoStandard, &sdata, 0);
+    if (hSt == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring sname(sdata.cStreamName);
+        std::wstring sLow = ToLowerW(sname);
+        if (sLow == L"::$data" || sLow == L":zone.identifier:$data" ||
+            sLow == L":smartscreen:$data" || sLow == L":encryptable:$data" ||
+            sLow.find(L":com.dropbox") == 0) {
+            continue;
+        }
+        if (sdata.StreamSize.QuadPart < 64 || sdata.StreamSize.QuadPart > 16LL * 1024 * 1024) {
+            continue;
+        }
+        std::wstring fullStream = filePath.wstring() + sname;
+        std::ifstream sin(fullStream.c_str(), std::ios::binary);
+        if (!sin) continue;
+        size_t readSz = static_cast<size_t>(std::min<LONGLONG>(sdata.StreamSize.QuadPart, 4LL * 1024 * 1024));
+        std::vector<uint8_t> buf(readSz);
+        sin.read(reinterpret_cast<char*>(buf.data()), readSz);
+        size_t got = static_cast<size_t>(sin.gcount());
+        if (got < 64) continue;
+        bool isMz = (buf[0] == 'M' && buf[1] == 'Z');
+        auto hits = yara.ScanBuffer(buf.data(), got, false);
+        if (isMz || !hits.empty()) {
+            Finding f;
+            f.category = Category::YARA_MATCH;
+            f.severity = Severity::CRITICAL;
+            f.family = hits.empty() ? "RAT.Persistence.NtfsAdsPayload" : hits[0].threat_name;
+            f.target = WideToUtf8(fullStream);
+            f.reason = isMz
+                ? "В альтернативном потоке NTFS (ADS) скрыт исполняемый модуль PE"
+                : "В альтернативном потоке NTFS (ADS) обнаружен код RAT (" + hits[0].rule_name + ")";
+            f.file_path = filePath.wstring();
+            out.push_back(std::move(f));
+        }
+    } while (FindNextStreamW(hSt, &sdata));
+    FindClose(hSt);
+}
+
+void InspectScriptOrLnkHelper(const YaraEngine& yara, const std::filesystem::path& filePath,
+                              const std::wstring& ext, std::vector<Finding>& out) {
+    std::error_code ec;
+    auto fsz = std::filesystem::file_size(filePath, ec);
+    if (ec || fsz < 16 || fsz > 2ULL * 1024 * 1024) return;
+    if (ext == L".lnk") {
+        std::wstring lnkCmd = ToLowerW(ParseLnkTargetStatic(filePath));
+        if (!lnkCmd.empty() &&
+            ((lnkCmd.find(L"powershell") != std::wstring::npos &&
+              (lnkCmd.find(L"-enc") != std::wstring::npos ||
+               lnkCmd.find(L"frombase64string") != std::wstring::npos ||
+               lnkCmd.find(L"downloadstring") != std::wstring::npos ||
+               lnkCmd.find(L"iex") != std::wstring::npos)) ||
+             ((lnkCmd.find(L"mshta") != std::wstring::npos || lnkCmd.find(L"regsvr32") != std::wstring::npos) &&
+              (lnkCmd.find(L"http://") != std::wstring::npos || lnkCmd.find(L"https://") != std::wstring::npos)))) {
+            Finding f;
+            f.category = Category::STARTUP_FILE;
+            f.severity = Severity::CRITICAL;
+            f.family = "RAT.Stager.MaliciousLnk";
+            f.target = WideToUtf8(filePath.wstring());
+            f.reason = "Ярлык .LNK в пользовательской папке запускает скрытый загрузчик RAT: " + WideToUtf8(lnkCmd.substr(0, 180));
+            f.file_path = filePath.wstring();
+            out.push_back(std::move(f));
+            return;
+        }
+    }
+    auto buf = ReadFileBytesCached(filePath, 2ULL * 1024 * 1024);
+    if (!buf || buf->empty()) return;
+    auto hits = yara.ScanBuffer(buf->data(), buf->size(), false);
+    if (!hits.empty()) {
+        Finding f;
+        f.category = Category::YARA_MATCH;
+        f.severity = hits[0].severity;
+        f.family = hits[0].threat_name;
+        f.target = WideToUtf8(filePath.wstring());
+        f.reason = "В скрипте/ярлыке обнаружен загрузчик RAT (" + hits[0].rule_name + ")";
+        f.file_path = filePath.wstring();
+        out.push_back(std::move(f));
+    }
+}
+
+void InspectDropFileCandidateHelper(const YaraEngine& yara, const std::filesystem::path& filePath,
+                                    bool exeOnly, bool checkAdsAlways, std::vector<Finding>& out) {
     static const std::set<std::wstring> scanExts = {
         L".exe", L".dll", L".scr", L".com", L".bin", L".dat"
     };
     static const std::set<std::wstring> scriptDropExts = {
         L".lnk", L".hta", L".vbs", L".vbe", L".js", L".jse", L".bat", L".cmd", L".ps1"
     };
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(filePath, ec)) return;
+    std::wstring ext = ToLowerW(filePath.extension().wstring());
+    if (!exeOnly && scriptDropExts.count(ext) > 0) {
+        std::wstring pLow = ToLowerW(filePath.parent_path().wstring());
+        if (checkAdsAlways || pLow.find(L"\\downloads") != std::wstring::npos || pLow.find(L"\\desktop") != std::wstring::npos) {
+            InspectScriptOrLnkHelper(yara, filePath, ext, out);
+            InspectNtfsAdsHelper(yara, filePath, out);
+        }
+        return;
+    }
+    if (exeOnly) {
+        if (ext != L".exe" && ext != L".scr") return;
+    } else if (scanExts.count(ext) == 0) {
+        return;
+    }
+    if (!exeOnly) {
+        std::wstring pLow = ToLowerW(filePath.parent_path().wstring());
+        if (checkAdsAlways || pLow.find(L"\\downloads") != std::wstring::npos || pLow.find(L"\\desktop") != std::wstring::npos) {
+            InspectNtfsAdsHelper(yara, filePath, out);
+        }
+    }
+
+    auto fsz = std::filesystem::file_size(filePath, ec);
+    if (ec || fsz < 64 || fsz > 24ULL * 1024 * 1024) return;
+    if (IsOwnExecutableFile(filePath)) return;
+
+    TrustStatus tr = VerifyFileTrust(filePath.wstring());
+    if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) return;
+
+    auto stHit = StructuralRatDetector::AnalyzeFile(filePath);
+    if (stHit.matched) {
+        Finding f;
+        f.category = (stHit.family == "Windows.Trojan.Winlocker") ? Category::WINLOCKER_THREAT : Category::STRUCTURAL_INVARIANT;
+        f.severity = Severity::CRITICAL;
+        f.family = stHit.family;
+        f.target = WideToUtf8(filePath.wstring());
+        f.reason = stHit.detail;
+        f.file_path = filePath.wstring();
+        out.push_back(std::move(f));
+        return;
+    }
+
+    auto hits = yara.ScanFile(filePath, 24);
+    if (!hits.empty()) {
+        Finding f;
+        f.category = Category::YARA_MATCH;
+        f.severity = hits[0].severity;
+        f.family = hits[0].threat_name;
+        f.target = WideToUtf8(filePath.wstring());
+        f.reason = "Обнаружен модуль RAT на диске (" + hits[0].rule_name + ")";
+        f.file_path = filePath.wstring();
+        out.push_back(std::move(f));
+    }
+}
+
+}
+
+void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) const {
     static const std::set<std::wstring> safeSubdirSkip = {
         L"microsoft", L"google", L"packages", L"package cache", L"programs",
         L"nvidia", L"amd", L"intel", L"jetbrains", L"pip", L"npm",
         L"antirat", L"squirreltemp", L"temp", L"cache", L"crashdumps"
     };
 
-    auto inspectNtfsAds = [&](const std::filesystem::path& filePath) {
-        DWORD fAttr = GetFileAttributesW(filePath.c_str());
-        if (fAttr == INVALID_FILE_ATTRIBUTES || (fAttr & FILE_ATTRIBUTE_REPARSE_POINT)) return;
-        WIN32_FIND_STREAM_DATA sdata{};
-        HANDLE hSt = FindFirstStreamW(filePath.c_str(), FindStreamInfoStandard, &sdata, 0);
-        if (hSt == INVALID_HANDLE_VALUE) return;
-        do {
-            std::wstring sname(sdata.cStreamName);
-            std::wstring sLow = ToLowerW(sname);
-            if (sLow == L"::$data" || sLow == L":zone.identifier:$data" ||
-                sLow == L":smartscreen:$data" || sLow == L":encryptable:$data" ||
-                sLow.find(L":com.dropbox") == 0) {
-                continue;
-            }
-            if (sdata.StreamSize.QuadPart < 64 || sdata.StreamSize.QuadPart > 16LL * 1024 * 1024) {
-                continue;
-            }
-            std::wstring fullStream = filePath.wstring() + sname;
-            std::ifstream sin(fullStream.c_str(), std::ios::binary);
-            if (!sin) continue;
-            size_t readSz = static_cast<size_t>(std::min<LONGLONG>(sdata.StreamSize.QuadPart, 4LL * 1024 * 1024));
-            std::vector<uint8_t> buf(readSz);
-            sin.read(reinterpret_cast<char*>(buf.data()), readSz);
-            size_t got = static_cast<size_t>(sin.gcount());
-            if (got < 64) continue;
-            bool isMz = (buf[0] == 'M' && buf[1] == 'Z');
-            auto hits = yara_.ScanBuffer(buf.data(), got, false);
-            if (isMz || !hits.empty()) {
-                Finding f;
-                f.category = Category::YARA_MATCH;
-                f.severity = Severity::CRITICAL;
-                f.family = hits.empty() ? "RAT.Persistence.NtfsAdsPayload" : hits[0].threat_name;
-                f.target = WideToUtf8(fullStream);
-                f.reason = isMz
-                    ? "В альтернативном потоке NTFS (ADS) скрыт исполняемый модуль PE"
-                    : "В альтернативном потоке NTFS (ADS) обнаружен код RAT (" + hits[0].rule_name + ")";
-                f.file_path = filePath.wstring();
-                out.push_back(std::move(f));
-            }
-        } while (FindNextStreamW(hSt, &sdata));
-        FindClose(hSt);
+    std::vector<std::filesystem::path> flatDirs;
+    std::set<std::wstring> seenFlat;
+    auto pushFlat = [&](const std::filesystem::path& p) {
+        std::wstring low = ToLowerW(p.wstring());
+        if (!low.empty() && seenFlat.insert(low).second) flatDirs.push_back(p);
     };
 
-    auto inspectScriptOrLnk = [&](const std::filesystem::path& filePath, const std::wstring& ext) {
-        std::error_code ec;
-        auto fsz = std::filesystem::file_size(filePath, ec);
-        if (ec || fsz < 16 || fsz > 2ULL * 1024 * 1024) return;
-        if (ext == L".lnk") {
-            std::wstring lnkCmd = ToLowerW(ParseLnkTargetStatic(filePath));
-            if (!lnkCmd.empty() &&
-                ((lnkCmd.find(L"powershell") != std::wstring::npos &&
-                  (lnkCmd.find(L"-enc") != std::wstring::npos ||
-                   lnkCmd.find(L"frombase64string") != std::wstring::npos ||
-                   lnkCmd.find(L"downloadstring") != std::wstring::npos ||
-                   lnkCmd.find(L"iex") != std::wstring::npos)) ||
-                 ((lnkCmd.find(L"mshta") != std::wstring::npos || lnkCmd.find(L"regsvr32") != std::wstring::npos) &&
-                  (lnkCmd.find(L"http://") != std::wstring::npos || lnkCmd.find(L"https://") != std::wstring::npos)))) {
-                Finding f;
-                f.category = Category::STARTUP_FILE;
-                f.severity = Severity::CRITICAL;
-                f.family = "RAT.Stager.MaliciousLnk";
-                f.target = WideToUtf8(filePath.wstring());
-                f.reason = "Ярлык .LNK в пользовательской папке запускает скрытый загрузчик RAT: " + WideToUtf8(lnkCmd.substr(0, 180));
-                f.file_path = filePath.wstring();
-                out.push_back(std::move(f));
-                return;
-            }
-        }
-        std::ifstream fin(filePath, std::ios::binary);
-        if (!fin) return;
-        std::vector<uint8_t> buf(static_cast<size_t>(fsz));
-        fin.read(reinterpret_cast<char*>(buf.data()), buf.size());
-        auto hits = yara_.ScanBuffer(buf.data(), buf.size(), false);
-        if (!hits.empty()) {
-            Finding f;
-            f.category = Category::YARA_MATCH;
-            f.severity = hits[0].severity;
-            f.family = hits[0].threat_name;
-            f.target = WideToUtf8(filePath.wstring());
-            f.reason = "В скрипте/ярлыке обнаружен загрузчик RAT (" + hits[0].rule_name + ")";
-            f.file_path = filePath.wstring();
-            out.push_back(std::move(f));
-        }
-    };
+    pushFlat(ExpandEnvW(L"%TEMP%"));
+    pushFlat(ExpandEnvW(L"%PUBLIC%"));
+    pushFlat(L"C:\\ProgramData\\Microsoft\\RuntimeBroker");
+    pushFlat(L"C:\\ProgramData");
 
-    auto inspectCandidate = [&](const std::filesystem::path& filePath, bool exeOnly) {
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(filePath, ec)) return;
-        std::wstring ext = ToLowerW(filePath.extension().wstring());
-        if (!exeOnly && scriptDropExts.count(ext) > 0) {
-            std::wstring pLow = ToLowerW(filePath.parent_path().wstring());
-            if (pLow.find(L"\\downloads") != std::wstring::npos || pLow.find(L"\\desktop") != std::wstring::npos) {
-                inspectScriptOrLnk(filePath, ext);
-                inspectNtfsAds(filePath);
-            }
-            return;
-        }
-        if (exeOnly) {
-            if (ext != L".exe" && ext != L".scr") return;
-        } else if (scanExts.count(ext) == 0) {
-            return;
-        }
-        if (!exeOnly) {
-            std::wstring pLow = ToLowerW(filePath.parent_path().wstring());
-            if (pLow.find(L"\\downloads") != std::wstring::npos || pLow.find(L"\\desktop") != std::wstring::npos) {
-                inspectNtfsAds(filePath);
-            }
-        }
-
-        auto fsz = std::filesystem::file_size(filePath, ec);
-        if (ec || fsz < 64 || fsz > 24ULL * 1024 * 1024) return;
-        if (IsOwnExecutableFile(filePath)) return;
-
-        TrustStatus tr = VerifyFileTrust(filePath.wstring());
-        if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) return;
-
-        auto stHit = StructuralRatDetector::AnalyzeFile(filePath);
-        if (stHit.matched) {
-            Finding f;
-            f.category = Category::STRUCTURAL_INVARIANT;
-            f.severity = Severity::CRITICAL;
-            f.family = stHit.family;
-            f.target = WideToUtf8(filePath.wstring());
-            f.reason = stHit.detail;
-            f.file_path = filePath.wstring();
-            out.push_back(std::move(f));
-            return;
-        }
-
-        auto hits = yara_.ScanFile(filePath, 24);
-        if (!hits.empty()) {
-            Finding f;
-            f.category = Category::YARA_MATCH;
-            f.severity = hits[0].severity;
-            f.family = hits[0].threat_name;
-            f.target = WideToUtf8(filePath.wstring());
-            f.reason = "Обнаружен модуль RAT на диске (" + hits[0].rule_name + ")";
-            f.file_path = filePath.wstring();
-            out.push_back(std::move(f));
-        }
-    };
-
-    std::vector<std::filesystem::path> flatDirs = {
-        ExpandEnvW(L"%TEMP%"),
-        ExpandEnvW(L"%APPDATA%"),
-        ExpandEnvW(L"%PUBLIC%"),
-        ExpandEnvW(L"%LOCALAPPDATA%\\Discord"),
-        ExpandEnvW(L"%APPDATA%\\Discord"),
-        ExpandEnvW(L"%LOCALAPPDATA%\\Microsoft\\Edge"),
-        ExpandEnvW(L"%LOCALAPPDATA%\\svchost"),
-        ExpandEnvW(L"%LOCALAPPDATA%\\Adobe\\Acrobat"),
-        std::filesystem::path(L"C:\\ProgramData\\Microsoft\\RuntimeBroker"),
-        std::filesystem::path(L"C:\\ProgramData"),
-        ExpandEnvW(L"%USERPROFILE%\\Downloads"),
-        ExpandEnvW(L"%USERPROFILE%\\Desktop")
-    };
+    for (const auto& prof : EnumerateUserProfileDirs()) {
+        pushFlat(prof / L"Downloads");
+        pushFlat(prof / L"Desktop");
+        pushFlat(prof / L"AppData\\Local\\Temp");
+        pushFlat(prof / L"AppData\\Roaming");
+        pushFlat(prof / L"AppData\\Local\\Discord");
+        pushFlat(prof / L"AppData\\Roaming\\Discord");
+        pushFlat(prof / L"AppData\\Local\\Microsoft\\Edge");
+        pushFlat(prof / L"AppData\\Local\\svchost");
+        pushFlat(prof / L"AppData\\Local\\Adobe\\Acrobat");
+    }
 
     for (const auto& base : flatDirs) {
         if (!std::filesystem::exists(base)) continue;
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
             if (entry.is_regular_file(ec)) {
-                inspectCandidate(entry.path(), false);
+                InspectDropFileCandidateHelper(yara_, entry.path(), false, false, out);
             } else if (entry.is_directory(ec)) {
                 std::wstring dLow = ToLowerW(entry.path().filename().wstring());
                 if (safeSubdirSkip.count(dLow) > 0) continue;
@@ -1332,15 +1446,16 @@ void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) cons
                 for (const auto& subEntry : std::filesystem::directory_iterator(entry.path(), ec)) {
                     if (++subCount > 40) break;
                     if (subEntry.is_regular_file(ec)) {
-                        inspectCandidate(subEntry.path(), true);
+                        InspectDropFileCandidateHelper(yara_, subEntry.path(), true, false, out);
                     }
                 }
             }
         }
     }
 
-    std::filesystem::path localApp = ExpandEnvW(L"%LOCALAPPDATA%");
-    if (std::filesystem::exists(localApp)) {
+    for (const auto& prof : EnumerateUserProfileDirs()) {
+        std::filesystem::path localApp = prof / L"AppData\\Local";
+        if (!std::filesystem::exists(localApp)) continue;
         std::error_code ec;
         for (const auto& entry : std::filesystem::directory_iterator(localApp, ec)) {
             if (!entry.is_directory(ec)) continue;
@@ -1353,10 +1468,50 @@ void PersistenceScanner::ScanDropDirectoriesYara(std::vector<Finding>& out) cons
                 DWORD attrs = GetFileAttributesW(subEntry.path().c_str());
                 bool isHiddenOrDiscord = (attrs != INVALID_FILE_ATTRIBUTES &&
                                           ((attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 || dLow == L"discord"));
-                inspectCandidate(subEntry.path(), !isHiddenOrDiscord);
+                InspectDropFileCandidateHelper(yara_, subEntry.path(), !isHiddenOrDiscord, false, out);
             }
         }
     }
+}
+
+size_t PersistenceScanner::ScanCustomDirectory(const std::filesystem::path& root, std::vector<Finding>& out) const {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(root, ec)) {
+        InspectDropFileCandidateHelper(yara_, root, false, true, out);
+        return 1;
+    }
+    if (!std::filesystem::is_directory(root, ec)) return 0;
+
+    static const std::set<std::wstring> skipNames = {
+        L"windows", L"$recycle.bin", L"system volume information", L"winsxs"
+    };
+    size_t checked = 0;
+    constexpr size_t kMaxCustomFiles = 4000;
+    std::vector<std::pair<std::filesystem::path, int>> stack = {{root, 0}};
+    while (!stack.empty() && checked < kMaxCustomFiles) {
+        auto [cur, depth] = std::move(stack.back());
+        stack.pop_back();
+        for (const auto& entry : std::filesystem::directory_iterator(cur, ec)) {
+            if (checked >= kMaxCustomFiles) break;
+            DWORD attrs = GetFileAttributesW(entry.path().c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            if (entry.is_directory(ec)) {
+                if (depth < 6) {
+                    std::wstring dLow = ToLowerW(entry.path().filename().wstring());
+                    if (skipNames.count(dLow) == 0) {
+                        stack.emplace_back(entry.path(), depth + 1);
+                    }
+                }
+            } else if (entry.is_regular_file(ec)) {
+                InspectDropFileCandidateHelper(yara_, entry.path(), false, true, out);
+                ++checked;
+                if ((checked % 80) == 0) {
+                    std::cout << "[PROGRESS] Проверено объектов: " << checked << "...\n";
+                }
+            }
+        }
+    }
+    return checked;
 }
 
 void PersistenceScanner::ScanNetshPrintLsaMonitors(std::vector<Finding>& out) const {
@@ -1468,6 +1623,192 @@ void PersistenceScanner::ScanNetshPrintLsaMonitors(std::vector<Finding>& out) co
             }
         }
         RegCloseKey(hLsa);
+    }
+}
+
+void PersistenceScanner::ScanActiveSetupDiscordAndShortcuts(std::vector<Finding>& out) const {
+    struct HiveItem {
+        HKEY hive;
+        const wchar_t* name;
+    };
+    for (const auto& h : std::vector<HiveItem>{{HKEY_LOCAL_MACHINE, L"HKLM"}, {HKEY_CURRENT_USER, L"HKCU"}}) {
+        const std::wstring base = L"SOFTWARE\\Microsoft\\Active Setup\\Installed Components";
+        for (REGSAM wow : {static_cast<REGSAM>(KEY_WOW64_64KEY), static_cast<REGSAM>(KEY_WOW64_32KEY)}) {
+            HKEY hRoot = nullptr;
+            if (RegOpenKeyExW(h.hive, base.c_str(), 0, KEY_READ | wow, &hRoot) != ERROR_SUCCESS) continue;
+            wchar_t comp[256]{};
+            for (DWORD idx = 0;; ++idx) {
+                DWORD nlen = 256;
+                if (RegEnumKeyExW(hRoot, idx, comp, &nlen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+                HKEY hComp = nullptr;
+                if (RegOpenKeyExW(hRoot, comp, 0, KEY_READ | wow, &hComp) != ERROR_SUCCESS) continue;
+                wchar_t stub[2048]{};
+                DWORD ssz = sizeof(stub) - sizeof(wchar_t), tp = 0;
+                if (RegQueryValueExW(hComp, L"StubPath", nullptr, &tp, reinterpret_cast<LPBYTE>(stub), &ssz) == ERROR_SUCCESS &&
+                    (tp == REG_SZ || tp == REG_EXPAND_SZ) && stub[0] != L'\0') {
+                    std::wstring expanded = ExpandEnvW(stub);
+                    std::wstring cmdLow = ToLowerW(expanded);
+                    std::wstring exe = ExtractExecutableFromCommandW(expanded);
+                    bool suspScript = (cmdLow.find(L"powershell") != std::wstring::npos ||
+                                       cmdLow.find(L"mshta") != std::wstring::npos ||
+                                       cmdLow.find(L"wscript") != std::wstring::npos ||
+                                       cmdLow.find(L"cscript") != std::wstring::npos ||
+                                       cmdLow.find(L"cmd.exe /c") != std::wstring::npos ||
+                                       cmdLow.find(L"javascript:") != std::wstring::npos ||
+                                       cmdLow.find(L"vbscript:") != std::wstring::npos ||
+                                       cmdLow.find(L"http://") != std::wstring::npos ||
+                                       cmdLow.find(L"https://") != std::wstring::npos);
+                    if (!suspScript && (cmdLow.find(L"rundll32") != std::wstring::npos ||
+                                        cmdLow.find(L"regsvr32") != std::wstring::npos)) {
+                        if (cmdLow.find(L"\\users\\") != std::wstring::npos ||
+                            cmdLow.find(L"\\appdata\\") != std::wstring::npos ||
+                            cmdLow.find(L"\\temp\\") != std::wstring::npos ||
+                            cmdLow.find(L"\\programdata\\") != std::wstring::npos) {
+                            suspScript = true;
+                        } else {
+                            auto trimW = [](std::wstring s) {
+                                size_t a = s.find_first_not_of(L" \t\r\n");
+                                if (a == std::wstring::npos) return std::wstring{};
+                                size_t b = s.find_last_not_of(L" \t\r\n");
+                                return s.substr(a, b - a + 1);
+                            };
+                            size_t sp = expanded.find_first_of(L" \t");
+                            if (sp != std::wstring::npos) {
+                                std::wstring argPart = trimW(expanded.substr(sp + 1));
+                                while (argPart.rfind(L"/", 0) == 0 || argPart.rfind(L"-", 0) == 0) {
+                                    size_t sp2 = argPart.find_first_of(L" \t");
+                                    if (sp2 == std::wstring::npos) { argPart.clear(); break; }
+                                    argPart = trimW(argPart.substr(sp2 + 1));
+                                }
+                                size_t comma = argPart.find(L',');
+                                if (comma != std::wstring::npos) argPart = argPart.substr(0, comma);
+                                if (!argPart.empty() && argPart.front() == L'"') {
+                                    size_t q2 = argPart.find(L'"', 1);
+                                    if (q2 != std::wstring::npos) argPart = argPart.substr(1, q2 - 1);
+                                }
+                                std::wstring dllTarget = trimW(argPart);
+                                if (!dllTarget.empty() && std::filesystem::exists(dllTarget) &&
+                                    !IsVerifiedSystemBinary(dllTarget)) {
+                                    suspScript = true;
+                                }
+                            }
+                        }
+                    }
+                    bool suspPath = !exe.empty() && IsUserWritableSuspiciousPath(exe);
+                    if (suspScript || suspPath) {
+                        Finding f;
+                        f.category = Category::REGISTRY_PERSIST;
+                        f.severity = Severity::HIGH;
+                        f.family = "RAT.Persistence.ActiveSetup";
+                        f.target = WideToUtf8(h.name) + "\\Active Setup\\" + WideToUtf8(comp);
+                        f.reason = "Подозрительная команда автозапуска Active Setup: " + WideToUtf8(stub);
+                        f.reg_hive = h.name;
+                        f.reg_subkey = base + L"\\" + comp;
+                        f.reg_value = L"StubPath";
+                        f.reg_delete_entire_key = true;
+                        if (!exe.empty() && std::filesystem::exists(exe)) f.file_path = exe;
+                        out.push_back(std::move(f));
+                    }
+                }
+                RegCloseKey(hComp);
+            }
+            RegCloseKey(hRoot);
+        }
+    }
+
+    std::error_code ec;
+    for (const auto& prof : EnumerateUserProfileDirs()) {
+        std::filesystem::path localApp = prof / L"AppData\\Local";
+        for (const wchar_t* dname : {L"Discord", L"DiscordCanary", L"DiscordPTB"}) {
+            std::filesystem::path dRoot = localApp / dname;
+            if (!std::filesystem::is_directory(dRoot, ec)) continue;
+            for (const auto& appDir : std::filesystem::directory_iterator(dRoot, ec)) {
+                if (!appDir.is_directory(ec)) continue;
+                if (ToLowerW(appDir.path().filename().wstring()).rfind(L"app-", 0) != 0) continue;
+                std::filesystem::path modsDir = appDir.path() / L"modules";
+                if (!std::filesystem::is_directory(modsDir, ec)) continue;
+                for (const auto& modDir : std::filesystem::directory_iterator(modsDir, ec)) {
+                    if (!modDir.is_directory(ec)) continue;
+                    if (ToLowerW(modDir.path().filename().wstring()).rfind(L"discord_desktop_core-", 0) != 0) continue;
+                    std::filesystem::path idxJs = modDir.path() / L"discord_desktop_core" / L"index.js";
+                    if (!std::filesystem::is_regular_file(idxJs, ec)) continue;
+                    uint64_t fsz = std::filesystem::file_size(idxJs, ec);
+                    std::ifstream fin(idxJs, std::ios::binary);
+                    if (!fin) continue;
+                    std::string jsText(static_cast<size_t>(std::min<uint64_t>(fsz, 65536)), '\0');
+                    fin.read(jsText.data(), static_cast<std::streamsize>(jsText.size()));
+                    std::string low = ToLowerA(jsText);
+
+                    bool isKnownClientMod = (low.find("betterdiscord") != std::string::npos ||
+                                             low.find("vencord") != std::string::npos ||
+                                             low.find("shelter") != std::string::npos);
+                    bool hasMaliciousJs = (low.find("http://") != std::string::npos ||
+                                           low.find("https://") != std::string::npos ||
+                                           low.find("api/webhooks") != std::string::npos ||
+                                           low.find("child_process") != std::string::npos ||
+                                           low.find("eval(") != std::string::npos ||
+                                           low.find("fromcharcode") != std::string::npos ||
+                                           low.find("localstorage") != std::string::npos ||
+                                           low.find("dpapi") != std::string::npos ||
+                                           low.find("unprotectdata") != std::string::npos);
+                    if (!isKnownClientMod && (hasMaliciousJs || fsz > 180)) {
+                        Finding f;
+                        f.category = Category::STARTUP_FILE;
+                        f.severity = Severity::CRITICAL;
+                        f.family = "RAT.DiscordClientInjection";
+                        f.target = WideToUtf8(idxJs.wstring());
+                        f.reason = "Обнаружена инъекция вредоносного JS-кода в клиент Discord (discord_desktop_core\\index.js)";
+                        f.file_path = idxJs.wstring();
+                        out.push_back(std::move(f));
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<std::filesystem::path> shortcutDirs;
+    for (const auto& prof : EnumerateUserProfileDirs()) {
+        shortcutDirs.push_back(prof / L"Desktop");
+        shortcutDirs.push_back(prof / L"AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+        shortcutDirs.push_back(prof / L"AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs");
+    }
+    shortcutDirs.push_back(ExpandEnvW(L"%PUBLIC%\\Desktop"));
+    static const std::regex lnkBrowserHijackRx(
+        R"((chrome|msedge|brave|opera|browser|firefox)\.exe.*(--load-extension|--disable-web-security))",
+        std::regex::icase
+    );
+    static const std::regex lnkCmdStagerRx(
+        R"((powershell.*(-enc|downloadstring|iex)|mshta.*https?://|cmd\.exe.*/c.*curl))",
+        std::regex::icase
+    );
+
+    for (const auto& sdir : shortcutDirs) {
+        if (!std::filesystem::is_directory(sdir, ec)) continue;
+        for (const auto& entry : std::filesystem::directory_iterator(sdir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (ToLowerW(entry.path().extension().wstring()) != L".lnk") continue;
+            std::string lnkUtf8 = WideToUtf8(ParseLnkTargetStatic(entry.path()));
+            if (lnkUtf8.empty()) continue;
+            if (std::regex_search(lnkUtf8, lnkBrowserHijackRx)) {
+                Finding f;
+                f.category = Category::STARTUP_FILE;
+                f.severity = Severity::HIGH;
+                f.family = "RAT.BrowserShortcutExtensionHijack";
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = "Ярлык браузера модифицирован для скрытой подгрузки расширения (--load-extension): " + lnkUtf8.substr(0, 140);
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+            } else if (std::regex_search(lnkUtf8, lnkCmdStagerRx)) {
+                Finding f;
+                f.category = Category::STARTUP_FILE;
+                f.severity = Severity::CRITICAL;
+                f.family = "RAT.ShortcutStager";
+                f.target = WideToUtf8(entry.path().wstring());
+                f.reason = "Ярлык содержит скрытую команду загрузки пейлоада: " + lnkUtf8.substr(0, 140);
+                f.file_path = entry.path().wstring();
+                out.push_back(std::move(f));
+            }
+        }
     }
 }
 

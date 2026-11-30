@@ -251,3 +251,52 @@ rule Windows_RAT_Loader_AmsiAesGzip_Stub {
     condition:
         $bsjb and $amsi and $amsi_dll and $vp and $gpa and $lla and $aes and $gzip and $asm_load and $writeb
 }
+
+
+rule Windows_RAT_PureRAT_v4_Builder_Relay {
+    meta:
+        threat_name = "Windows.RAT.PureRAT_Builder"
+        date = "2026-11-29"
+        severity = 100
+    strings:
+        $bsjb = "BSJB" ascii
+        $s1 = "PureRAT licence relay" wide ascii
+        $s2 = "CN=PureRAT Agent" wide ascii
+        $s3 = "api.purecoder.io" wide ascii
+        $s4 = "PureCrack.assets.inner." wide ascii
+        $s5 = "PayloadSource.zip" wide ascii
+    condition:
+        ($bsjb and 2 of ($s1, $s2, $s3, $s4)) or ($bsjb and $s2 and $s5)
+}
+
+rule Windows_RAT_PureRAT_v4_PCLoader_Stub {
+    meta:
+        threat_name = "Windows.RAT.PureRAT"
+        date = "2026-11-29"
+        severity = 100
+    strings:
+        $bsjb = "BSJB" ascii
+        $pcl = "PCLoader" ascii fullword
+        $zip = "PayloadSource.zip" wide ascii
+        $pb  = "protobuf-net.dll" wide ascii
+        $tdes = "TripleDES" ascii
+        $gz  = "GZipStream" ascii
+    condition:
+        $bsjb and $zip and $pb and ($pcl or ($tdes and $gz))
+}
+
+rule Windows_RAT_PureRAT_v4_Implant {
+    meta:
+        threat_name = "Windows.RAT.PureRAT"
+        date = "2026-11-29"
+        severity = 100
+    strings:
+        $bsjb = "BSJB" ascii
+        $f1 = "stadrmoOn1" ascii fullword
+        $f2 = "pwfVayjWiK" ascii fullword
+        $cert = "PureRAT Agent" wide ascii
+        $ssl = "SslStream" ascii wide
+        $pb = "ProtoContractAttribute" ascii
+    condition:
+        $bsjb and (($f1 and $f2) or ($cert and $ssl and $pb))
+}

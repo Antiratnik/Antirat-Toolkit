@@ -187,22 +187,32 @@ uint32_t RvaToOffset(uint32_t rva, const IMAGE_SECTION_HEADER* sections, uint16_
     }
     return 0;
 }
+std::wstring BuildStampedCacheKey(const std::wstring& path) {
+    std::error_code ec;
+    std::filesystem::path p(path);
+    auto sz = std::filesystem::file_size(p, ec);
+    uint64_t fsz = ec ? 0 : static_cast<uint64_t>(sz);
+    auto ft = std::filesystem::last_write_time(p, ec);
+    int64_t mt = ec ? 0 : static_cast<int64_t>(ft.time_since_epoch().count());
+    return ToLowerW(path) + L"|" + std::to_wstring(fsz) + L"|" + std::to_wstring(mt);
+}
 }
 
 TrustStatus VerifyFileTrust(const std::wstring& file_path) {
-    std::wstring key = ToLowerW(file_path);
+    if (!std::filesystem::exists(file_path)) {
+        return TrustStatus::FILE_NOT_FOUND;
+    }
+
+    std::wstring key = BuildStampedCacheKey(file_path);
     {
         std::lock_guard<std::mutex> lk(g_trust_mutex);
         auto it = g_trust_cache.find(key);
         if (it != g_trust_cache.end()) return it->second;
     }
 
-    if (!std::filesystem::exists(file_path)) {
-        return TrustStatus::FILE_NOT_FOUND;
-    }
-
     TrustStatus st = VerifyEmbeddedTrust(file_path);
-    if (st == TrustStatus::UNSIGNED && key.rfind(L"c:\\windows\\", 0) == 0) {
+    std::wstring lowPath = ToLowerW(file_path);
+    if (st == TrustStatus::UNSIGNED && lowPath.rfind(L"c:\\windows\\", 0) == 0) {
         TrustStatus catSt = VerifyCatalogTrust(file_path);
         if (catSt == TrustStatus::TRUSTED_MICROSOFT || catSt == TrustStatus::TRUSTED_THIRD_PARTY) {
             st = catSt;
@@ -211,6 +221,7 @@ TrustStatus VerifyFileTrust(const std::wstring& file_path) {
 
     {
         std::lock_guard<std::mutex> lk(g_trust_mutex);
+        if (g_trust_cache.size() >= 4096) g_trust_cache.clear();
         g_trust_cache[key] = st;
     }
     return st;
@@ -243,7 +254,8 @@ bool IsOwnedByTrustedInstaller(const std::wstring& file_path) {
 }
 
 PEAnalysis AnalyzePEFile(const std::filesystem::path& file_path) {
-    std::wstring cacheKey = ToLowerW(file_path.wstring());
+    if (!std::filesystem::exists(file_path)) return {};
+    std::wstring cacheKey = BuildStampedCacheKey(file_path.wstring());
     {
         std::lock_guard<std::mutex> lk(g_pe_mutex);
         auto it = g_pe_cache.find(cacheKey);
@@ -445,21 +457,37 @@ PEAnalysis AnalyzePEFile(const std::filesystem::path& file_path) {
             res.notable_imports.push_back("Webcam/Audio Surveillance IAT");
         }
 
-        bool hook = has("SetWindowsHookExA") || has("SetWindowsHookExW") || has("GetAsyncKeyState");
+        const std::string sHookA = XOR_A("SetWindowsHookExA");
+        const std::string sHookW = XOR_A("SetWindowsHookExW");
+        bool hook = has(sHookA.c_str()) || has(sHookW.c_str()) || has("GetAsyncKeyState");
         bool clipOrSleep = has("AddClipboardFormatListener") || has("GetClipboardData") || has("SetThreadExecutionState");
         if (hook && clipOrSleep) {
             res.has_rat_spy_imports = true;
             res.notable_imports.push_back("Keylogger/Clipboard IAT");
         }
 
-        if (has("RtlSetProcessIsCritical")) {
+        const std::string sCritProc = XOR_A("RtlSetProcessIsCritical");
+        const std::string sBlockIn = XOR_A("BlockInput");
+        if (has(sCritProc.c_str())) {
             res.has_critical_proc_import = true;
-            res.notable_imports.push_back("RtlSetProcessIsCritical");
+            res.notable_imports.push_back("Critical-Process Flag IAT");
+        }
+
+        bool inputLock = has(sBlockIn.c_str()) ||
+                         ((has(sHookA.c_str()) || has(sHookW.c_str())) &&
+                          (has("ClipCursor") || has("SwapMouseButton") || has("SystemParametersInfoA") || has("SystemParametersInfoW")));
+        bool uiSuppress = (has("FindWindowA") || has("FindWindowW")) && has("ShowWindow");
+        bool killOrCrit = has("TerminateProcess") || has(sCritProc.c_str()) ||
+                          has("ExitWindowsEx") || has("InitiateSystemShutdownExW");
+        if (inputLock && (uiSuppress || killOrCrit)) {
+            res.has_winlocker_imports = true;
+            res.notable_imports.push_back("Winlocker Input-Hook/Lock IAT");
         }
     }
 
     {
         std::lock_guard<std::mutex> lk(g_pe_mutex);
+        if (g_pe_cache.size() >= 4096) g_pe_cache.clear();
         g_pe_cache[cacheKey] = res;
     }
     return res;

@@ -11,6 +11,7 @@ public:
     explicit PersistenceScanner(const YaraEngine& yara);
 
     std::vector<Finding> RunAll(bool deep_drop_scan = false) const;
+    size_t ScanCustomDirectory(const std::filesystem::path& root, std::vector<Finding>& out) const;
 
 private:
     const YaraEngine& yara_;
@@ -27,6 +28,7 @@ private:
     void ScanRemovableUsbWorms(std::vector<Finding>& out) const;
     void ScanDropDirectoriesYara(std::vector<Finding>& out) const;
     void ScanNetshPrintLsaMonitors(std::vector<Finding>& out) const;
+    void ScanActiveSetupDiscordAndShortcuts(std::vector<Finding>& out) const;
     void ScanHostsFile(std::vector<Finding>& out) const;
 };
 

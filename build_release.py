@@ -23,7 +23,13 @@ def run_step(cmd: list[str], cwd: Path = ROOT) -> None:
         raise SystemExit(res.returncode)
 
 
-def write_sealed_endpoints(endpoints: list[str], target_py: Path) -> None:
+def write_sealed_endpoints(endpoints: list[str], target_py: Path, pinned_pubkey_b64: str = "") -> None:
+    if not pinned_pubkey_b64 and target_py.is_file():
+        for ln in target_py.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.startswith("PINNED_ED25519_PUBKEY_B64"):
+                _, val = ln.split("=", 1)
+                pinned_pubkey_b64 = val.strip().strip('"').strip("'")
+                break
     key = secrets.token_bytes(32)
     blobs = []
     for ep in endpoints:
@@ -49,6 +55,7 @@ def write_sealed_endpoints(endpoints: list[str], target_py: Path) -> None:
             "",
             "_LOCK = threading.Lock()",
             "_CACHED_NODE: str | None = None",
+            f'PINNED_ED25519_PUBKEY_B64 = "{pinned_pubkey_b64}"',
             "",
             "",
             "def _unseal(blob: bytes) -> str:",
@@ -167,11 +174,30 @@ def main() -> int:
     if args.cloud_endpoint:
         write_sealed_endpoints(args.cloud_endpoint, ROOT / "cloud_endpoints.py")
 
+    for stale in (BUILD_DIR / "launcher_pins.hpp", BUILD_DIR / "integrity_pins.py"):
+        if stale.exists():
+            stale.unlink()
+
     cmake_cfg = ["cmake", "-S", str(ROOT), "-B", str(BUILD_DIR), "-DCMAKE_BUILD_TYPE=Release"]
     if not (BUILD_DIR / "CMakeCache.txt").exists() and shutil.which("ninja"):
         cmake_cfg.extend(["-G", "Ninja"])
     run_step(cmake_cfg)
     run_step(["cmake", "--build", str(BUILD_DIR), "--config", "Release"])
+
+    engine_bin = locate_built_exe("antirat.exe")
+    engine_sha = hashlib.sha256(engine_bin.read_bytes()).hexdigest()
+    try:
+        shield_bin = locate_built_exe("antirat_shield.dll")
+        shield_sha = hashlib.sha256(shield_bin.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        shield_bin = None
+        shield_sha = ""
+
+    pins_py = BUILD_DIR / "integrity_pins.py"
+    pins_py.write_text(
+        f'ENGINE_EXE_SHA256 = "{engine_sha}"\nSHIELD_DLL_SHA256 = "{shield_sha}"\n',
+        encoding="utf-8",
+    )
 
     if not args.skip_pyinstaller:
         icon_path = ROOT / "assets" / "antirat.ico"
@@ -224,6 +250,8 @@ def main() -> int:
             "--hidden-import",
             "clr",
             "--hidden-import",
+            "antirat_ui_html",
+            "--hidden-import",
             "cloud_endpoints",
             "--hidden-import",
             "rat_static_inspector",
@@ -239,8 +267,12 @@ def main() -> int:
             "capstone",
             "--hidden-import",
             "Crypto",
-            str(ROOT / "antirat_gui.py"),
+            "--hidden-import",
+            "cryptography.hazmat.primitives.asymmetric.ed25519",
         ]
+        if (ROOT / "ui_guard.py").is_file():
+            pyi_cmd.extend(["--paths", str(BUILD_DIR), "--hidden-import", "ui_guard", "--hidden-import", "integrity_pins"])
+        pyi_cmd.append(str(ROOT / "antirat_gui.py"))
         run_step(pyi_cmd)
 
         if RELEASE_DIR.exists():
@@ -249,9 +281,45 @@ def main() -> int:
     else:
         RELEASE_DIR.mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(locate_built_exe("antirat.exe"), RELEASE_DIR / "antirat.exe")
+    ui_sha = ""
+    ui_exe = RELEASE_DIR / "antirat_ui.exe"
+    if ui_exe.is_file():
+        ui_sha = hashlib.sha256(ui_exe.read_bytes()).hexdigest()
+
+    if ui_sha:
+        internal_pins_lines: list[str] = []
+        internal_dir = RELEASE_DIR / "_internal"
+        if internal_dir.is_dir():
+            for fp in sorted(internal_dir.rglob("*")):
+                if fp.is_file() and fp.suffix.lower() in (".dll", ".pyd", ".exe", ".zip"):
+                    rel = fp.relative_to(internal_dir).as_posix().replace('"', '\\"')
+                    fsha = hashlib.sha256(fp.read_bytes()).hexdigest()
+                    internal_pins_lines.append(f'    {{L"{rel}", "{fsha}"}},')
+
+        pins_hpp = BUILD_DIR / "launcher_pins.hpp"
+        pins_content = [
+            "#pragma once",
+            f'#define ANTIRAT_PINNED_UI_SHA256 "{ui_sha}"',
+            f'#define ANTIRAT_PINNED_ENGINE_SHA256 "{engine_sha}"',
+        ]
+        if shield_sha:
+            pins_content.append(f'#define ANTIRAT_PINNED_SHIELD_SHA256 "{shield_sha}"')
+        if internal_pins_lines:
+            pins_content.append("#define ANTIRAT_HAS_INTERNAL_PINS 1")
+            pins_content.append("struct InternalPinEntry { const wchar_t* rel; const char* sha256; };")
+            pins_content.append("static constexpr InternalPinEntry kInternalPins[] = {")
+            pins_content.extend(internal_pins_lines)
+            pins_content.append("};")
+        pins_hpp.write_text("\n".join(pins_content) + "\n", encoding="utf-8")
+        for obj in BUILD_DIR.rglob("gui_launcher.cpp.obj"):
+            obj.unlink(missing_ok=True)
+        run_step(["cmake", "--build", str(BUILD_DIR), "--config", "Release", "--target", "antirat_gui"])
+
+    shutil.copy2(engine_bin, RELEASE_DIR / "antirat.exe")
     shutil.copy2(locate_built_exe("antirat_gui.exe"), RELEASE_DIR / "antirat_gui.exe")
     shutil.copy2(locate_built_exe("antirat_uninstaller.exe"), RELEASE_DIR / "Uninstall.exe")
+    if shield_bin is not None:
+        shutil.copy2(shield_bin, RELEASE_DIR / "antirat_shield.dll")
     shutil.copytree(ROOT / "rules", RELEASE_DIR / "rules", dirs_exist_ok=True)
     shutil.copytree(ROOT / "assets", RELEASE_DIR / "assets", dirs_exist_ok=True)
 

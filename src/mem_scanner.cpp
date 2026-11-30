@@ -242,20 +242,20 @@ std::string ScanBufferForRatC2Endpoint(const uint8_t* buf, size_t len) {
         return "SheetRAT Google Sheets C2 (" + gs.substr(0, 80) + ")";
     }
 
-    if (hasSubstr("/api/c2/gateway") && hasSubstr("wruntime.log")) {
-        return "WebRAT v2 HTTP C2 (/api/c2/gateway)";
+    if (hasSubstr(XOR_A("/api/c2/gateway").c_str()) && hasSubstr(XOR_A("wruntime.log").c_str())) {
+        return "WebRAT v2 HTTP C2 (gateway)";
     }
-    std::string sl = extractAsciiToken("tonapi.io/v2/dns/", 48);
-    if (!sl.empty() && hasSubstr("/sa1at/")) {
+    std::string sl = extractAsciiToken(XOR_A("tonapi.io/v2/dns/").c_str(), 48);
+    if (!sl.empty() && hasSubstr(XOR_A("/sa1at/").c_str())) {
         return "WebRAT Salat TON C2 (" + sl + ")";
     }
 
-    if (hasSubstr("X-Rat-Token") && (hasSubstr(".workers.dev") || hasSubstr("BatRat_SecKey"))) {
-        return "Bat sRAT C2 (Workers/X-Rat-Token)";
+    if (hasSubstr(XOR_A("X-Rat-Token").c_str()) && (hasSubstr(XOR_A(".workers.dev").c_str()) || hasSubstr(XOR_A("BatRat_SecKey").c_str()))) {
+        return "Bat sRAT C2 (Workers)";
     }
 
-    if (hasSubstr("OpenRatInst") && (hasSubstr("OpenRatCam") || hasSubstr("OpenRatDisp"))) {
-        return "OpenRAT Client Session (OpenRatInst)";
+    if (hasSubstr(XOR_A("OpenRatInst").c_str()) && (hasSubstr(XOR_A("OpenRatCam").c_str()) || hasSubstr(XOR_A("OpenRatDisp").c_str()))) {
+        return "OpenRAT Client Session";
     }
 
     return {};
@@ -420,6 +420,35 @@ std::vector<ProcessRecord> EnumerateProcessesWithCmdline() {
     return list;
 }
 
+std::unordered_set<uint32_t> CollectFullscreenTopmostWindowPids() {
+    struct Ctx {
+        int scrW;
+        int scrH;
+        std::unordered_set<uint32_t> pids;
+    } ctx{GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), {}};
+
+    if (ctx.scrW <= 0 || ctx.scrH <= 0) return {};
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TOPMOST) == 0) return TRUE;
+        RECT rc{};
+        if (!GetWindowRect(hwnd, &rc)) return TRUE;
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (w >= (c->scrW * 85) / 100 && h >= (c->scrH * 85) / 100) {
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid > 4) c->pids.insert(wpid);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.pids;
+}
+
 MemoryAndProcessScanner::MemoryAndProcessScanner(const YaraEngine& yara) : yara_(yara) {}
 
 std::vector<Finding> MemoryAndProcessScanner::ScanAllProcesses(
@@ -431,6 +460,7 @@ std::vector<Finding> MemoryAndProcessScanner::ScanAllProcesses(
     if (procs.empty()) return {};
 
     auto ancestorPids = BuildCallerProcessTreeExclusions(procs);
+    auto topmostFullscreenPids = CollectFullscreenTopmostWindowPids();
 
     unsigned int numThreads = std::clamp(std::thread::hardware_concurrency(), 2u, 8u);
     std::atomic<size_t> nextIdx{0};
@@ -442,7 +472,7 @@ std::vector<Finding> MemoryAndProcessScanner::ScanAllProcesses(
         while (true) {
             size_t idx = nextIdx.fetch_add(1);
             if (idx >= procs.size()) break;
-            InspectSingleProcess(procs[idx], ancestorPids, dump_dir, localFindings, scan_all_memory);
+            InspectSingleProcess(procs[idx], ancestorPids, topmostFullscreenPids, dump_dir, localFindings, scan_all_memory);
         }
         if (!localFindings.empty()) {
             std::lock_guard<std::mutex> lk(outMutex);
@@ -457,12 +487,83 @@ std::vector<Finding> MemoryAndProcessScanner::ScanAllProcesses(
     for (unsigned int t = 0; t < numThreads; ++t) pool.emplace_back(worker);
     for (auto& th : pool) th.join();
 
+    if (HMODULE hWts = LoadLibraryW(L"wtsapi32.dll")) {
+        struct WTS_PROCESS_INFOW_LOCAL {
+            DWORD SessionId;
+            DWORD ProcessId;
+            LPWSTR pProcessName;
+            PSID pUserSid;
+        };
+        using FnWtsEnum = BOOL(WINAPI*)(HANDLE, DWORD, DWORD, WTS_PROCESS_INFOW_LOCAL**, DWORD*);
+        using FnWtsFree = VOID(WINAPI*)(PVOID);
+        auto pWtsEnum = reinterpret_cast<FnWtsEnum>(reinterpret_cast<void*>(GetProcAddress(hWts, "WTSEnumerateProcessesW")));
+        auto pWtsFree = reinterpret_cast<FnWtsFree>(reinterpret_cast<void*>(GetProcAddress(hWts, "WTSFreeMemory")));
+        auto takeCurrentSnapPids = []() -> std::unordered_set<uint32_t> {
+            std::unordered_set<uint32_t> pids;
+            HANDLE hs = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (hs == INVALID_HANDLE_VALUE) return pids;
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(hs, &pe)) {
+                do {
+                    pids.insert(pe.th32ProcessID);
+                } while (Process32NextW(hs, &pe));
+            }
+            CloseHandle(hs);
+            return pids;
+        };
+
+        if (pWtsEnum && pWtsFree) {
+            std::unordered_set<uint32_t> snapBefore = takeCurrentSnapPids();
+            WTS_PROCESS_INFOW_LOCAL* wtsList = nullptr;
+            DWORD wtsCount = 0;
+            if (!snapBefore.empty() && pWtsEnum(nullptr, 0, 1, &wtsList, &wtsCount) && wtsList) {
+                std::unordered_set<uint32_t> snapAfter = takeCurrentSnapPids();
+                DWORD selfPid = GetCurrentProcessId();
+                for (DWORD i = 0; i < wtsCount; ++i) {
+                    DWORD pid = wtsList[i].ProcessId;
+                    if (pid <= 4 || pid == selfPid || snapBefore.count(pid) > 0 || snapAfter.count(pid) > 0 ||
+                        ancestorPids.count(pid) > 0) {
+                        continue;
+                    }
+                    HANDLE hP = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                    if (!hP) continue;
+                    DWORD exitCode = 0;
+                    wchar_t pathBuf[MAX_PATH * 2]{};
+                    DWORD pLen = MAX_PATH * 2;
+                    bool alive = GetExitCodeProcess(hP, &exitCode) && exitCode == STILL_ACTIVE;
+                    bool gotPath = QueryFullProcessImageNameW(hP, 0, pathBuf, &pLen) != FALSE;
+                    CloseHandle(hP);
+                    if (!alive || !gotPath || IsOwnExecutableFile(pathBuf) || IsVerifiedSystemBinary(pathBuf)) {
+                        continue;
+                    }
+                    TrustStatus tr = VerifyFileTrust(pathBuf);
+                    if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) {
+                        continue;
+                    }
+                    Finding f;
+                    f.category = Category::PE_HEURISTIC;
+                    f.severity = Severity::CRITICAL;
+                    f.family = "Rootkit.HiddenProcess_CrossView";
+                    f.target = WideToUtf8(pathBuf) + " (PID " + std::to_string(pid) + ")";
+                    f.reason = "Обнаружен скрытый неподписанный процесс (отсутствует в Toolhelp32, найден через WTSEnumerateProcessesW)";
+                    f.pid = pid;
+                    f.file_path = pathBuf;
+                    findings.push_back(std::move(f));
+                }
+                pWtsFree(wtsList);
+            }
+        }
+        FreeLibrary(hWts);
+    }
+
     return findings;
 }
 
 void MemoryAndProcessScanner::InspectSingleProcess(
     const ProcessRecord& proc,
     const std::unordered_set<uint32_t>& ancestor_pids,
+    const std::unordered_set<uint32_t>& topmost_fullscreen_pids,
     const std::filesystem::path& dump_dir,
     std::vector<Finding>& out,
     bool scan_memory) {
@@ -549,8 +650,10 @@ void MemoryAndProcessScanner::InspectSingleProcess(
     if (!proc.cmdline.empty()) {
         std::string cmdUtf8 = WideToUtf8(proc.cmdline);
         static const std::vector<std::tuple<std::regex, std::string, Severity>> cmdRules = {
-            {std::regex(R"((\s--uac-off\b|\belevated-steal\b|\\Microsoft\\Windows\\Explorer\\[^\\]+\.exe.*--installed))", std::regex::icase),
+            {std::regex(XOR_A(R"((\s--uac-off\b|\belevated-steal\b|\\Microsoft\\Windows\\Explorer\\[^\\]+\.exe.*--installed))"), std::regex::icase),
              "Windows.RAT.WebRAT_v2", Severity::CRITICAL},
+            {std::regex(XOR_A(R"((catcrypt_show\.vbs|\$unlocker_id\.ux-cryptobytes|svchosts\.exe\s+--guard))"), std::regex::icase),
+             "Windows.Trojan.Winlocker", Severity::CRITICAL},
             {std::regex(R"(netsh(\.exe)?\s+advfirewall\s+firewall\s+add\s+rule\s+.*WinBlock_)", std::regex::icase),
              "RAT.AVFirewallBlocker", Severity::CRITICAL},
             {std::regex(R"((chrome|msedge|brave)\.exe.*--no-sandbox.*--allow-no-sandbox-job.*--disable-gpu)", std::regex::icase),
@@ -579,12 +682,28 @@ void MemoryAndProcessScanner::InspectSingleProcess(
     }
 
     if (!proc.full_path.empty() && peInfo.is_valid_pe && isUnsigned) {
+        bool isFullscreenTopmost = (topmost_fullscreen_pids.count(proc.pid) > 0);
+        if ((isFullscreenTopmost && (peInfo.has_winlocker_imports || peInfo.has_critical_proc_import || inDropDir)) ||
+            (inDropDir && peInfo.has_winlocker_imports)) {
+            Finding f;
+            f.category = Category::WINLOCKER_THREAT;
+            f.severity = Severity::CRITICAL;
+            f.family = isFullscreenTopmost ? "Winlocker.ActiveScreenLock" : "Winlocker.BehavioralIAT";
+            f.target = dispTarget;
+            f.reason = isFullscreenTopmost
+                ? "Неподписанный процесс удерживает полноэкранное окно WS_EX_TOPMOST поверх системы с признаками блокировки ввода"
+                : "Неподписанный процесс в пользовательской папке импортирует API блокировки ввода/экрана";
+            f.pid = proc.pid;
+            f.file_path = proc.full_path;
+            out.push_back(std::move(f));
+        }
+
         if (peInfo.has_koivm_section || peInfo.has_critical_proc_import ||
             ((inDropDir || IsLegitWindowsSystemPath(proc.full_path)) && peInfo.has_injector_imports && peInfo.has_rat_spy_imports)) {
             std::string reason = peInfo.has_koivm_section
                 ? "Виртуализированная сборка .NET (секция KoiVM / Beds-Protector)"
                 : (peInfo.has_critical_proc_import
-                   ? "Неподписанный процесс импортирует RtlSetProcessIsCritical (BSOD-защита RAT)"
+                   ? "Неподписанный процесс импортирует критический системный флаг (BSOD-защита RAT)"
                    : "Сочетание API инжекта процессов (RunPE) и скрытого наблюдения (HVNC/кейлоггер/камера)");
             Finding f;
             f.category = Category::PE_HEURISTIC;
@@ -600,7 +719,9 @@ void MemoryAndProcessScanner::InspectSingleProcess(
         if (peInfo.core_pe_size <= 28ULL * 1024 * 1024) {
             if (auto stHit = StructuralRatDetector::AnalyzeFile(proc.full_path); stHit.matched) {
                 Finding f;
-                f.category = Category::STRUCTURAL_INVARIANT;
+                f.category = (stHit.family == "Windows.Trojan.Winlocker")
+                    ? Category::WINLOCKER_THREAT
+                    : Category::STRUCTURAL_INVARIANT;
                 f.severity = Severity::CRITICAL;
                 f.family = stHit.family;
                 f.target = dispTarget;
@@ -635,7 +756,7 @@ void MemoryAndProcessScanner::InspectSingleProcess(
             f.severity = Severity::CRITICAL;
             f.family = "RAT.CriticalProcess_BSOD_Guard";
             f.target = dispTarget;
-            f.reason = "Неподписанный процесс установил ядерную BSOD-защиту от завершения (BreakOnTermination)";
+            f.reason = "Неподписанный процесс установил ядерную BSOD-защиту от завершения";
             f.pid = proc.pid;
             f.file_path = proc.full_path;
             out.push_back(std::move(f));
@@ -815,11 +936,14 @@ void MemoryAndProcessScanner::InspectSingleProcess(
                 reportedStructuralMem = true;
                 std::wstring dumped = DumpMemoryRegionToDisk(dump_dir, proc.pid, mbi.BaseAddress, memBuf.data(), got);
                 Finding f;
-                f.category = Category::STRUCTURAL_INVARIANT;
+                bool isWl = (stHit.family == "Windows.Trojan.Winlocker");
+                f.category = isWl ? Category::WINLOCKER_THREAT : Category::STRUCTURAL_INVARIANT;
                 f.severity = Severity::CRITICAL;
                 f.family = stHit.family;
                 f.target = dispTarget;
-                f.reason = "В памяти процесса обнаружен криптографический/структурный маркер RAT: " + stHit.detail;
+                f.reason = isWl
+                    ? ("В памяти процесса обнаружен блокировщик экрана: " + stHit.detail)
+                    : ("В памяти процесса обнаружен криптографический/структурный маркер RAT: " + stHit.detail);
                 f.pid = proc.pid;
                 f.dumped_mem_path = dumped;
                 if (!IsVerifiedSystemBinary(proc.full_path)) f.file_path = proc.full_path;

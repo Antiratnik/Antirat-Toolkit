@@ -1,7 +1,7 @@
 [Setup]
 AppId={{8E9A74B1-4F2C-4D31-9B10-6A8C2E9D1107}
 AppName=AntiRAT
-AppVersion=1.1.0
+AppVersion=1.2.0
 AppPublisher=AntiRAT Toolkit
 DefaultDirName={autopf}\AntiRAT
 DefaultGroupName=AntiRAT
@@ -28,6 +28,7 @@ Source: "..\dist\AntiRAT\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdi
 
 [Icons]
 Name: "{autoprograms}\AntiRAT"; Filename: "{app}\antirat_gui.exe"; IconFilename: "{app}\assets\antirat.ico"
+Name: "{autoprograms}\Удалить AntiRAT"; Filename: "{app}\Uninstall.exe"; IconFilename: "{app}\assets\antirat.ico"
 Name: "{autodesktop}\AntiRAT"; Filename: "{app}\antirat_gui.exe"; IconFilename: "{app}\assets\antirat.ico"; Tasks: desktopicon
 
 [Run]

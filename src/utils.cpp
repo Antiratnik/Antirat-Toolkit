@@ -7,7 +7,11 @@
 #include <cwctype>
 #include <fstream>
 #include <iomanip>
+#include <list>
+#include <mutex>
+#include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace antirat {
 
@@ -496,6 +500,141 @@ bool UnhookLocalNtdll() {
     pUnmapSec(GetCurrentProcess(), cleanBase);
     CloseHandle(hSection);
     return restored;
+}
+
+std::vector<std::filesystem::path> EnumerateUserProfileDirs() {
+    std::vector<std::filesystem::path> out;
+    std::set<std::wstring> seen;
+    auto pushUnique = [&](const std::wstring& raw) {
+        if (raw.empty()) return;
+        std::wstring exp = ExpandEnvW(raw);
+        while (exp.size() > 3 && exp.back() == L'\\') exp.pop_back();
+        std::wstring low = ToLowerW(exp);
+        if (low.empty() || seen.count(low) > 0) return;
+        std::error_code ec;
+        if (!std::filesystem::is_directory(exp, ec)) return;
+        seen.insert(low);
+        out.emplace_back(exp);
+    };
+
+    pushUnique(L"%USERPROFILE%");
+
+    HKEY hProfList = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
+                      0, KEY_READ | KEY_WOW64_64KEY, &hProfList) == ERROR_SUCCESS) {
+        for (DWORD idx = 0; ; ++idx) {
+            wchar_t sidBuf[128]{};
+            DWORD sidLen = 128;
+            if (RegEnumKeyExW(hProfList, idx, sidBuf, &sidLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            std::wstring sid(sidBuf);
+            if (sid == L"S-1-5-18" || sid == L"S-1-5-19" || sid == L"S-1-5-20") continue;
+            HKEY hUser = nullptr;
+            if (RegOpenKeyExW(hProfList, sidBuf, 0, KEY_READ | KEY_WOW64_64KEY, &hUser) == ERROR_SUCCESS) {
+                wchar_t valBuf[MAX_PATH * 2]{};
+                DWORD valBytes = sizeof(valBuf) - sizeof(wchar_t), tp = 0;
+                if (RegQueryValueExW(hUser, L"ProfileImagePath", nullptr, &tp,
+                                     reinterpret_cast<LPBYTE>(valBuf), &valBytes) == ERROR_SUCCESS &&
+                    (tp == REG_SZ || tp == REG_EXPAND_SZ)) {
+                    pushUnique(valBuf);
+                }
+                RegCloseKey(hUser);
+            }
+        }
+        RegCloseKey(hProfList);
+    }
+    return out;
+}
+
+std::shared_ptr<const std::vector<uint8_t>> ReadFileBytesCached(const std::filesystem::path& path, size_t max_bytes) {
+    struct CacheEntry {
+        uint64_t size = 0;
+        int64_t mtime = 0;
+        size_t maxCap = 0;
+        std::shared_ptr<const std::vector<uint8_t>> data;
+    };
+    static std::mutex s_mtx;
+    static std::list<std::wstring> s_lru;
+    static std::unordered_map<std::wstring, std::pair<CacheEntry, std::list<std::wstring>::iterator>> s_map;
+    static size_t s_totalBytes = 0;
+
+    std::error_code ec;
+    auto fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz == 0) return nullptr;
+    auto ft = std::filesystem::last_write_time(path, ec);
+    int64_t mtimeVal = ec ? 0 : static_cast<int64_t>(ft.time_since_epoch().count());
+    std::wstring key = ToLowerW(path.wstring());
+
+    {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        auto it = s_map.find(key);
+        if (it != s_map.end() && it->second.first.size == fsz &&
+            it->second.first.mtime == mtimeVal && it->second.first.maxCap >= max_bytes) {
+            s_lru.splice(s_lru.begin(), s_lru, it->second.second);
+            return it->second.first.data;
+        }
+    }
+
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return nullptr;
+    size_t readLen = static_cast<size_t>(std::min<uint64_t>(fsz, max_bytes));
+    if (fsz > 4ULL * 1024 * 1024) {
+        std::vector<uint8_t> hdr(4096);
+        if (f.read(reinterpret_cast<char*>(hdr.data()), 4096)) {
+            IMAGE_DOS_HEADER dos{};
+            std::memcpy(&dos, hdr.data(), sizeof(dos));
+            if (dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 &&
+                static_cast<size_t>(dos.e_lfanew) <= hdr.size() - sizeof(IMAGE_NT_HEADERS64)) {
+                uint32_t peSig = 0;
+                std::memcpy(&peSig, hdr.data() + dos.e_lfanew, sizeof(peSig));
+                if (peSig == IMAGE_NT_SIGNATURE) {
+                    IMAGE_FILE_HEADER fh{};
+                    std::memcpy(&fh, hdr.data() + dos.e_lfanew + 4, sizeof(fh));
+                    size_t secOff = static_cast<size_t>(dos.e_lfanew) + 4 + sizeof(IMAGE_FILE_HEADER) + fh.SizeOfOptionalHeader;
+                    if (fh.NumberOfSections <= 64 &&
+                        secOff + static_cast<size_t>(fh.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER) <= hdr.size()) {
+                        const auto* secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(hdr.data() + secOff);
+                        uint64_t peEnd = 0;
+                        for (uint16_t s = 0; s < fh.NumberOfSections; ++s) {
+                            uint64_t e = static_cast<uint64_t>(secs[s].PointerToRawData) + secs[s].SizeOfRawData;
+                            if (e > peEnd) peEnd = e;
+                        }
+                        if (peEnd > 0 && peEnd < fsz && (fsz - peEnd) >= 4ULL * 1024 * 1024) {
+                            readLen = static_cast<size_t>(std::min<uint64_t>(peEnd, max_bytes));
+                        }
+                    }
+                }
+            }
+        }
+        f.clear();
+        f.seekg(0, std::ios::beg);
+    }
+
+    auto vec = std::make_shared<std::vector<uint8_t>>(readLen);
+    if (!f.read(reinterpret_cast<char*>(vec->data()), static_cast<std::streamsize>(readLen))) return nullptr;
+    std::shared_ptr<const std::vector<uint8_t>> cvec = vec;
+
+    {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        auto old = s_map.find(key);
+        if (old != s_map.end()) {
+            s_totalBytes -= old->second.first.data ? old->second.first.data->size() : 0;
+            s_lru.erase(old->second.second);
+            s_map.erase(old);
+        }
+        s_lru.push_front(key);
+        s_map[key] = {CacheEntry{fsz, mtimeVal, max_bytes, cvec}, s_lru.begin()};
+        s_totalBytes += cvec->size();
+        while ((s_map.size() > 24 || s_totalBytes > 64ULL * 1024 * 1024) && !s_lru.empty()) {
+            const std::wstring& tailKey = s_lru.back();
+            auto tit = s_map.find(tailKey);
+            if (tit != s_map.end()) {
+                s_totalBytes -= tit->second.first.data ? tit->second.first.data->size() : 0;
+                s_map.erase(tit);
+            }
+            s_lru.pop_back();
+        }
+    }
+    return cvec;
 }
 
 }

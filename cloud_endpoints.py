@@ -7,6 +7,7 @@ _SEALED_NODES: tuple[bytes, ...] = ()
 
 _LOCK = threading.Lock()
 _CACHED_NODE: str | None = None
+PINNED_ED25519_PUBKEY_B64 = ""
 
 
 def _unseal(blob: bytes) -> str:

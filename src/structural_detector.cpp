@@ -29,8 +29,8 @@ bool ContainsBytes(const uint8_t* hay, size_t hayLen, const uint8_t* needle, siz
     return false;
 }
 
-bool ContainsAscii(const uint8_t* hay, size_t hayLen, const char* s) {
-    return ContainsBytes(hay, hayLen, reinterpret_cast<const uint8_t*>(s), std::strlen(s));
+bool ContainsAscii(const uint8_t* hay, size_t hayLen, const std::string& s) {
+    return ContainsBytes(hay, hayLen, reinterpret_cast<const uint8_t*>(s.data()), s.size());
 }
 
 bool ContainsWideAscii(const uint8_t* hay, size_t hayLen, const char* s) {
@@ -44,32 +44,39 @@ bool ContainsWideAscii(const uint8_t* hay, size_t hayLen, const char* s) {
     return ContainsBytes(hay, hayLen, w.data(), w.size());
 }
 
+bool ContainsWideAscii(const uint8_t* hay, size_t hayLen, const std::string& s) {
+    return ContainsWideAscii(hay, hayLen, s.c_str());
+}
+
 StructuralHit CheckX509RatCertificates(const uint8_t* data, size_t len) {
     static constexpr uint8_t kOidCommonName[5] = {0x06, 0x03, 0x55, 0x04, 0x03};
     struct CertSig {
-        const char* cn;
+        std::string cn;
         const char* family;
     };
-    static constexpr CertSig kSigs[] = {
-        {"AsyncRAT Server", "Windows.RAT.AsyncRAT"},
-        {"Quasar Server", "Windows.RAT.QuasarRAT"},
-        {"Pulsar Server", "Windows.RAT.Pulsar"},
-        {"VenomRAT", "Windows.RAT.VenomRAT"},
-        {"Venom Server", "Windows.RAT.VenomRAT"},
-        {"DcRat Server", "Windows.RAT.DCRat"},
-        {"DcRat", "Windows.RAT.DCRat"},
-        {"Liberix_Server", "Windows.RAT.Liberium"},
-        {"PureHVNC", "Windows.RAT.PureHVNC"},
-        {"PureCoder", "Windows.RAT.PureHVNC"},
-        {"WorldWind", "Windows.RAT.WorldWind"},
-        {"Orcus Server", "Windows.RAT.Orcus"},
-        {"BoratRat", "Windows.RAT.BoratRAT"},
-        {"Kurwa bobr", "Windows.RAT.WebRAT_Salat"}
+    static const std::vector<CertSig> kSigs = {
+        {XOR_A("AsyncRAT Server"), "Windows.RAT.AsyncRAT"},
+        {XOR_A("Quasar Server"), "Windows.RAT.QuasarRAT"},
+        {XOR_A("Pulsar Server"), "Windows.RAT.Pulsar"},
+        {XOR_A("VenomRAT"), "Windows.RAT.VenomRAT"},
+        {XOR_A("Venom Server"), "Windows.RAT.VenomRAT"},
+        {XOR_A("DcRat Server"), "Windows.RAT.DCRat"},
+        {XOR_A("DcRat"), "Windows.RAT.DCRat"},
+        {XOR_A("Liberix_Server"), "Windows.RAT.Liberium"},
+        {XOR_A("PureHVNC"), "Windows.RAT.PureHVNC"},
+        {XOR_A("PureCoder"), "Windows.RAT.PureHVNC"},
+        {XOR_A("PureRAT Agent"), "Windows.RAT.PureRAT"},
+        {XOR_A("WorldWind"), "Windows.RAT.WorldWind"},
+        {XOR_A("Orcus Server"), "Windows.RAT.Orcus"},
+        {XOR_A("BoratRat"), "Windows.RAT.BoratRAT"},
+        {XOR_A("Kurwa bobr"), "Windows.RAT.WebRAT_Salat"}
     };
 
     if (len < 16) return {};
     size_t limit = len - 8;
     size_t pos = 0;
+    const std::string kLib1 = XOR_A("liberium");
+    const std::string kLib2 = XOR_A("liberix");
     while (pos <= limit) {
         const void* p = std::memchr(data + pos, 0x06, (limit - pos) + 1);
         if (!p) break;
@@ -86,7 +93,7 @@ StructuralHit CheckX509RatCertificates(const uint8_t* data, size_t len) {
                     }
                 }
                 std::string cnLow = ToLowerA(cnVal);
-                if (cnLow.find("liberium") != std::string::npos || cnLow.find("liberix") != std::string::npos) {
+                if (cnLow.find(kLib1) != std::string::npos || cnLow.find(kLib2) != std::string::npos) {
                     return {true, "Windows.RAT.Liberium", "Встроенный TLS-сертификат управления RAT (X.509 CN=" + cnVal + ")"};
                 }
             }
@@ -301,52 +308,59 @@ StructuralHit CheckDotNetMetadataInvariants(const uint8_t* data, size_t len) {
                 "Метаданные .NET CLR (BSJB) содержат криптографическую соль PBKDF2 семейства AsyncRAT/Quasar/Pulsar"};
     }
 
-    if (ContainsWideAscii(data, len, "<Xwormmm>") ||
-        ContainsWideAscii(data, len, "<XWormmm>") ||
-        (ContainsWideAscii(data, len, "StartDDos") && ContainsWideAscii(data, len, "savePlugin")) ||
-        (ContainsAscii(data, len, "AlgorithmAES") && ContainsAscii(data, len, "AES_Encryptor") && ContainsAscii(data, len, "AES_Decryptor"))) {
+    if (ContainsWideAscii(data, len, XOR_A("<Xwormmm>")) ||
+        ContainsWideAscii(data, len, XOR_A("<XWormmm>")) ||
+        (ContainsWideAscii(data, len, XOR_A("StartDDos")) && ContainsWideAscii(data, len, XOR_A("savePlugin"))) ||
+        (ContainsAscii(data, len, XOR_A("AlgorithmAES")) && ContainsAscii(data, len, XOR_A("AES_Encryptor")) && ContainsAscii(data, len, XOR_A("AES_Decryptor")))) {
         return {true, "Windows.RAT.XWorm",
                 "В потоке метаданных .NET обнаружен протокол или шифратор конфигурации XWorm RAT"};
     }
 
-    if (ContainsWideAscii(data, len, "HVNC_REPLY_MESSAGE") ||
-        (ContainsWideAscii(data, len, "Pac_ket") && ContainsWideAscii(data, len, "sendPlugin"))) {
+    if (ContainsWideAscii(data, len, XOR_A("HVNC_REPLY_MESSAGE")) ||
+        (ContainsWideAscii(data, len, XOR_A("Pac_ket")) && ContainsWideAscii(data, len, XOR_A("sendPlugin")))) {
         return {true, "Windows.RAT.AsyncRAT_VenomRAT",
                 "В потоке строк #US сборки .NET обнаружен сериализатор команд AsyncRAT/VenomRAT"};
     }
 
-    if (ContainsWideAscii(data, len, "OpenRatInst") &&
-        (ContainsWideAscii(data, len, "OpenRatCam") ||
-         ContainsWideAscii(data, len, "OpenRatDisp") ||
-         (ContainsWideAscii(data, len, "fun_msgbox") && ContainsWideAscii(data, len, "fun_taskbar")))) {
+    if (ContainsWideAscii(data, len, XOR_A("OpenRatInst")) &&
+        (ContainsWideAscii(data, len, XOR_A("OpenRatCam")) ||
+         ContainsWideAscii(data, len, XOR_A("OpenRatDisp")) ||
+         (ContainsWideAscii(data, len, XOR_A("fun_msgbox")) && ContainsWideAscii(data, len, XOR_A("fun_taskbar"))))) {
         return {true, "Windows.RAT.OpenRAT",
                 "В потоке метаданных .NET обнаружены артефакты протокола и мьютекса OpenRAT"};
     }
 
-    if (ContainsWideAscii(data, len, "Local\\WinHostService_") ||
-        ContainsWideAscii(data, len, "BatRat_SecKey_") ||
-        (ContainsAscii(data, len, "Stealer.Salsa.") &&
-         (ContainsWideAscii(data, len, "HostProcessSvchost") || ContainsWideAscii(data, len, "X-Rat-Token")))) {
+    if (ContainsWideAscii(data, len, XOR_A("Local\\WinHostService_")) ||
+        ContainsWideAscii(data, len, XOR_A("BatRat_SecKey_")) ||
+        (ContainsAscii(data, len, XOR_A("Stealer.Salsa.")) &&
+         (ContainsWideAscii(data, len, XOR_A("HostProcessSvchost")) || ContainsWideAscii(data, len, XOR_A("X-Rat-Token"))))) {
         return {true, "Windows.RAT.Bat_sRAT_Salsa",
-                "В потоке метаданных .NET обнаружены маркеры Bat sRAT / Stealer.Salsa"};
+                "В потоке метаданных .NET обнаружены маркеры целевого RAT-семейства"};
     }
 
     static const uint8_t kVanishFibKey[8] = {0x01, 0x02, 0x03, 0x05, 0x08, 0x0D, 0x15, 0x22};
-    static const uint8_t kVanishAmsiRet18[8] = {0xB8, 0x57, 0x00, 0x07, 0x80, 0xC2, 0x18, 0x00};
+    static constexpr uint8_t kVanishAmsiXor[8] = {
+        0xB8 ^ 0x5A, 0x57 ^ 0x5A, 0x00 ^ 0x5A, 0x07 ^ 0x5A,
+        0x80 ^ 0x5A, 0xC2 ^ 0x5A, 0x18 ^ 0x5A, 0x00 ^ 0x5A
+    };
+    uint8_t vanishAmsi[8]{};
+    volatile uint8_t vanishKey = 0x5A;
+    uint8_t vkAmsi = vanishKey;
+    for (size_t i = 0; i < sizeof(vanishAmsi); ++i) vanishAmsi[i] = kVanishAmsiXor[i] ^ vkAmsi;
     if (ContainsBytes(data, len, kVanishFibKey, sizeof(kVanishFibKey)) &&
-        ContainsBytes(data, len, kVanishAmsiRet18, sizeof(kVanishAmsiRet18)) &&
-        ContainsWideAscii(data, len, "vboxservice") &&
-        ContainsWideAscii(data, len, "dnspy")) {
+        ContainsBytes(data, len, vanishAmsi, sizeof(vanishAmsi)) &&
+        ContainsWideAscii(data, len, XOR_A("vboxservice")) &&
+        ContainsWideAscii(data, len, XOR_A("dnspy"))) {
         return {true, "Windows.RAT.VanishCrypter_Stub",
                 "В сборке .NET обнаружен загрузчик Vanish Cryptor с таблицей Фибоначчи и патчем AMSI"};
     }
 
-    if (ContainsWideAscii(data, len, "amsi.dll") &&
-        ContainsWideAscii(data, len, "AmsiScanBuffer") &&
-        ContainsAscii(data, len, "VirtualProtect") &&
-        ContainsAscii(data, len, "AesManaged") &&
-        ContainsAscii(data, len, "GZipStream") &&
-        ContainsAscii(data, len, "WriteByte")) {
+    if (ContainsWideAscii(data, len, XOR_A("amsi.dll")) &&
+        ContainsWideAscii(data, len, XOR_A("AmsiScanBuffer")) &&
+        ContainsAscii(data, len, XOR_A("VirtualProtect")) &&
+        ContainsAscii(data, len, XOR_A("AesManaged")) &&
+        ContainsAscii(data, len, XOR_A("GZipStream")) &&
+        ContainsAscii(data, len, XOR_A("WriteByte"))) {
         return {true, "Windows.RAT.Loader.AmsiAesGzip",
                 "В сборке .NET обнаружен криптозагрузчик AES+GZip с динамическим патчем AMSI"};
     }
@@ -462,10 +476,10 @@ StructuralHit CheckDotNetMetadataInvariants(const uint8_t* data, size_t len) {
                             unsigned char ch = static_cast<unsigned char>(enc[c]);
                             dec[c] = (ch < 128) ? lut[ch] : enc[c];
                         }
-                        if (dec == "AmsiScanBuffer") hasAmsi = true;
-                        else if (dec == "EtwEventWrite") hasEtw = true;
-                        else if (dec == "AppInit_DLLs" || dec == "SaveInvoke" || dec == "Plugin.Plugin" ||
-                                 dec == "Software\\gogoduck" || dec.find("xdwd") != std::string::npos) {
+                        if (dec == XOR_A("AmsiScanBuffer")) hasAmsi = true;
+                        else if (dec == XOR_A("EtwEventWrite")) hasEtw = true;
+                        else if (dec == XOR_A("AppInit_DLLs") || dec == XOR_A("SaveInvoke") || dec == XOR_A("Plugin.Plugin") ||
+                                 dec == XOR_A("Software\\gogoduck") || dec.find(XOR_A("xdwd")) != std::string::npos) {
                             hasRatMarker = true;
                         }
                         if (foundC2.empty() && dec.find(':') != std::string::npos && dec.size() >= 7 && dec.size() <= 80) {
@@ -490,11 +504,75 @@ StructuralHit CheckDotNetMetadataInvariants(const uint8_t* data, size_t len) {
 
 StructuralHit CheckNativeRootkitDll(const uint8_t* data, size_t len) {
     if (len < 0x400) return {};
-    if (ContainsAscii(data, len, ".0Dev") &&
-        ContainsAscii(data, len, "NtQuerySystemInformation") &&
-        (ContainsAscii(data, len, "ZwQueryDirectoryFile") || ContainsAscii(data, len, "NtQueryDirectoryFile"))) {
+    if (ContainsAscii(data, len, XOR_A(".0Dev")) &&
+        ContainsAscii(data, len, XOR_A("NtQuerySystemInformation")) &&
+        (ContainsAscii(data, len, XOR_A("ZwQueryDirectoryFile")) || ContainsAscii(data, len, XOR_A("NtQueryDirectoryFile")))) {
         return {true, "Windows.Rootkit.Liberium_r77",
-                "Модуль пользовательского руткита (.0Dev / r77: перехват NtQuerySystemInformation + ZwQueryDirectoryFile)"};
+                "Модуль пользовательского руткита (r77-перехват системного перечисления процессов и файлов)"};
+    }
+    if ((ContainsWideAscii(data, len, XOR_A("Global\\GomoRat_U")) || ContainsWideAscii(data, len, XOR_A("Local\\GomoRat_UM")) ||
+         ContainsAscii(data, len, XOR_A("JunkKit.dll"))) &&
+        (ContainsAscii(data, len, XOR_A("NtQuerySystemInf")) || ContainsAscii(data, len, XOR_A("NtQueryDirectory")))) {
+        return {true, "Windows.Rootkit.GomoRAT_JunkKit",
+                "Нативный руткит GomoRAT / LiberiumRecode (shared-memory перехват API)"};
+    }
+    return {};
+}
+
+StructuralHit CheckGomoRatAndMbrMarkers(const uint8_t* data, size_t len) {
+    if (len < 512) return {};
+    if ((ContainsAscii(data, len, XOR_A("Client.Helper.JunkKit")) || ContainsAscii(data, len, XOR_A("Client.Helper.AsmiAndETW"))) ||
+        ContainsWideAscii(data, len, XOR_A("GomoRat_UM2")) || ContainsWideAscii(data, len, XOR_A("GomoRat_ExplorerReset")) ||
+        (ContainsAscii(data, len, XOR_A("J0in3r.BitmapDecoder")) && ContainsAscii(data, len, XOR_A("J0in3r.Caesars")))) {
+        return {true, "Windows.RAT.GomoRAT_LiberiumRecode",
+                "Обнаружен имплант или дроппер семейства GomoRAT v2.0 / LiberiumRecode"};
+    }
+    const std::string sPd0 = XOR_A("\\\\.\\PhysicalDrive0");
+    if (len < 1024 * 1024 &&
+        (ContainsAscii(data, len, sPd0) || ContainsWideAscii(data, len, sPd0)) &&
+        ContainsAscii(data, len, XOR_A("WriteFile")) &&
+        (ContainsAscii(data, len, XOR_A("RtlAdjustPrivilege")) || ContainsAscii(data, len, XOR_A("ExitWindowsEx")))) {
+        return {true, "Windows.Trojan.Winlocker",
+                "Прямой перезаписчик загрузочного сектора PhysicalDrive0 (MBR-локер / вайпер)"};
+    }
+    return {};
+}
+
+StructuralHit CheckWinlockerBehaviorMarkers(const uint8_t* data, size_t len) {
+    if (len < 512) return {};
+    auto hasAny = [&](const std::string& s) {
+        return ContainsAscii(data, len, s) || ContainsWideAscii(data, len, s);
+    };
+
+    if (ContainsAscii(data, len, XOR_A("UXCFG001")) &&
+        (ContainsAscii(data, len, XOR_A("UXWAV001")) || ContainsAscii(data, len, XOR_A("UXIMG001")) ||
+         hasAny(XOR_A("ux-cfg-v1|ojb-2026|desk")) || hasAny(XOR_A("zelya.guard.v3|2026|bench")) ||
+         hasAny(XOR_A("Global\\CatCryptMutex")))) {
+        return {true, "Windows.Trojan.Winlocker",
+                "Встроенный шифрованный оверлей UXCFG001 семейства UxLocker / Zelya / CatLocker"};
+    }
+
+    if ((hasAny(XOR_A("Service UXCryptor started.")) || hasAny(XOR_A("M0reT1me-Cryptor")) || hasAny(XOR_A("BIBORAN-Cryptor"))) &&
+        (hasAny(XOR_A("* Windows blocked!")) || hasAny(XOR_A("$unlocker_id.ux-cryptobytes")) || hasAny(XOR_A("Memory section at address 0x0424")))) {
+        return {true, "Windows.Trojan.Winlocker",
+                "Блокировщик экрана семейства UxCryptor / BIBORAN-Cryptor"};
+    }
+
+    bool hasInputHook = hasAny(XOR_A("BlockInput")) || hasAny(XOR_A("WH_KEYBOARD_LL")) || hasAny(XOR_A("SetWindowsHookEx"));
+    bool hasShellHide = hasAny(XOR_A("Shell_TrayWnd")) || (hasAny(XOR_A("taskmgr")) && hasAny(XOR_A("DisableTaskMgr")));
+    bool hasPolicySabotage = hasAny(XOR_A("DisableTaskMgr")) || hasAny(XOR_A("DisableRegistryTools")) ||
+                             hasAny(XOR_A("DisableCMD")) || hasAny(XOR_A("CurrentVersion\\Winlogon"));
+    bool hasCritical = hasAny(XOR_A("RtlSetProcessIsCritical")) || hasAny(XOR_A("BreakOnTermination"));
+    bool hasLockMsg = hasAny(XOR_A("Windows blocked")) || hasAny(XOR_A("Windows is locked")) ||
+                      hasAny(XOR_A("Your PC is locked")) || hasAny(XOR_A("unlock code")) ||
+                      hasAny(XOR_A("enter pin")) || hasAny(XOR_A("Enter password to unlock")) ||
+                      hasAny(XOR_A("CatCrypt")) || hasAny(XOR_A("LockWorkstation"));
+
+    int buckets = (hasInputHook ? 1 : 0) + (hasShellHide ? 1 : 0) +
+                  (hasPolicySabotage ? 1 : 0) + (hasCritical ? 1 : 0) + (hasLockMsg ? 1 : 0);
+    if (buckets >= 3 && (hasInputHook || hasCritical) && (hasPolicySabotage || hasShellHide || hasCritical || hasLockMsg)) {
+        return {true, "Windows.Trojan.Winlocker",
+                "Поведенческий профиль блокировщика экрана (подавление оболочки/политик + перехват/критический статус)"};
     }
     return {};
 }
@@ -513,20 +591,20 @@ StructuralHit CheckGoPclntabImplant(const uint8_t* data, size_t len) {
     if ((minLc != 1 && minLc != 2 && minLc != 4) || (ptrSz != 4 && ptrSz != 8)) return {};
 
     struct GoRatPkg {
-        const char* marker;
+        std::string marker;
         const char* family;
     };
-    static constexpr GoRatPkg kGoRats[] = {
-        {"webrat-stub/", "Windows.RAT.WebRAT_v2"},
-        {"main.acquireAppBoundMasterKey", "Windows.RAT.WebRAT_v2"},
-        {"main.decryptAppBoundKeyCOM", "Windows.RAT.WebRAT_v2"},
-        {"main.startAgentWatchdog", "Windows.RAT.WebRAT_v2"},
-        {"main.runWatchdogSupervisor", "Windows.RAT.WebRAT_v2"},
-        {"main.handleRoflWS", "Windows.RAT.WebRAT_v2"},
-        {"salat/tsc.go", "Windows.RAT.WebRAT_Salat"},
-        {"bishopfox/sliver/implant", "Windows.RAT.Sliver"},
-        {"Spark/client/core", "Windows.RAT.SparkRAT"},
-        {"AdaptixBeacon", "Windows.RAT.AdaptixC2"}
+    static const std::vector<GoRatPkg> kGoRats = {
+        {XOR_A("webrat-stub/"), "Windows.RAT.WebRAT_v2"},
+        {XOR_A("main.acquireAppBoundMasterKey"), "Windows.RAT.WebRAT_v2"},
+        {XOR_A("main.decryptAppBoundKeyCOM"), "Windows.RAT.WebRAT_v2"},
+        {XOR_A("main.startAgentWatchdog"), "Windows.RAT.WebRAT_v2"},
+        {XOR_A("main.runWatchdogSupervisor"), "Windows.RAT.WebRAT_v2"},
+        {XOR_A("main.handleRoflWS"), "Windows.RAT.WebRAT_v2"},
+        {XOR_A("salat/tsc.go"), "Windows.RAT.WebRAT_Salat"},
+        {XOR_A("bishopfox/sliver/implant"), "Windows.RAT.Sliver"},
+        {XOR_A("Spark/client/core"), "Windows.RAT.SparkRAT"},
+        {XOR_A("AdaptixBeacon"), "Windows.RAT.AdaptixC2"}
     };
 
     for (const auto& g : kGoRats) {
@@ -558,6 +636,14 @@ StructuralHit StructuralRatDetector::AnalyzeBuffer(const uint8_t* data, size_t l
         return rkHit;
     }
 
+    if (auto gomoHit = CheckGomoRatAndMbrMarkers(data, len); gomoHit.matched) {
+        return gomoHit;
+    }
+
+    if (auto wlHit = CheckWinlockerBehaviorMarkers(data, len); wlHit.matched) {
+        return wlHit;
+    }
+
     if (!is_memory_region || (data[0] == 'M' && data[1] == 'Z')) {
         if (auto rc4Hit = CheckRemcosRc4SettingsResource(data, len); rc4Hit.matched) {
             return rc4Hit;
@@ -568,6 +654,7 @@ StructuralHit StructuralRatDetector::AnalyzeBuffer(const uint8_t* data, size_t l
 }
 
 StructuralHit StructuralRatDetector::AnalyzeFile(const std::filesystem::path& path) {
+    if (IsOwnExecutableFile(path)) return {};
     static std::mutex s_mtx;
     static std::unordered_map<std::wstring, StructuralHit> s_cache;
     std::wstring key = ToLowerW(path.wstring());
@@ -577,17 +664,10 @@ StructuralHit StructuralRatDetector::AnalyzeFile(const std::filesystem::path& pa
         if (it != s_cache.end()) return it->second;
     }
 
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return {};
-    std::streamsize sz = f.tellg();
-    if (sz < 64) return {};
-    f.seekg(0, std::ios::beg);
+    auto buf = ReadFileBytesCached(path, 32ULL * 1024 * 1024);
+    if (!buf || buf->size() < 64) return {};
 
-    size_t readLen = static_cast<size_t>(std::min<uint64_t>(static_cast<uint64_t>(sz), 32ULL * 1024 * 1024));
-    std::vector<uint8_t> buf(readLen);
-    if (!f.read(reinterpret_cast<char*>(buf.data()), readLen)) return {};
-
-    StructuralHit res = AnalyzeBuffer(buf.data(), buf.size(), false);
+    StructuralHit res = AnalyzeBuffer(buf->data(), buf->size(), false);
     {
         std::lock_guard<std::mutex> lk(s_mtx);
         s_cache[key] = res;

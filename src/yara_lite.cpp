@@ -743,59 +743,28 @@ std::vector<YaraMatchResult> YaraEngine::ScanBuffer(const uint8_t* data, size_t 
 }
 
 std::vector<YaraMatchResult> YaraEngine::ScanFile(const std::filesystem::path& path, size_t max_mb) const {
+    if (IsOwnExecutableFile(path)) return {};
     static std::mutex s_file_cache_mtx;
     static std::unordered_map<std::wstring, std::vector<YaraMatchResult>> s_file_cache;
-    std::wstring key = ToLowerW(path.wstring()) + L"|" + std::to_wstring(rules_.size());
+    std::error_code ec;
+    auto fsz = std::filesystem::file_size(path, ec);
+    if (ec || fsz == 0) return {};
+    auto ft = std::filesystem::last_write_time(path, ec);
+    int64_t mt = ec ? 0 : static_cast<int64_t>(ft.time_since_epoch().count());
+    std::wstring key = ToLowerW(path.wstring()) + L"|" + std::to_wstring(rules_.size()) +
+                       L"|" + std::to_wstring(fsz) + L"|" + std::to_wstring(mt);
     {
         std::lock_guard<std::mutex> lk(s_file_cache_mtx);
         auto it = s_file_cache.find(key);
         if (it != s_file_cache.end()) return it->second;
     }
 
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return {};
-    std::streamsize totalSz = f.tellg();
-    if (totalSz <= 0) return {};
-    f.seekg(0, std::ios::beg);
-
-    size_t readBytes = static_cast<size_t>(std::min<uint64_t>((uint64_t)totalSz, (uint64_t)max_mb * 1024ULL * 1024ULL));
-
-    if ((uint64_t)totalSz > 4 * 1024 * 1024) {
-        std::vector<uint8_t> hdr(4096);
-        if (f.read(reinterpret_cast<char*>(hdr.data()), 4096)) {
-            IMAGE_DOS_HEADER dos{};
-            std::memcpy(&dos, hdr.data(), sizeof(dos));
-            if (dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 &&
-                (size_t)dos.e_lfanew <= hdr.size() - sizeof(IMAGE_NT_HEADERS64)) {
-                uint32_t peSig = 0;
-                std::memcpy(&peSig, hdr.data() + dos.e_lfanew, sizeof(peSig));
-                if (peSig == IMAGE_NT_SIGNATURE) {
-                    IMAGE_FILE_HEADER fh{};
-                    std::memcpy(&fh, hdr.data() + dos.e_lfanew + 4, sizeof(fh));
-                    size_t secOff = (size_t)dos.e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER) + fh.SizeOfOptionalHeader;
-                    if (fh.NumberOfSections <= 64 && secOff + (size_t)fh.NumberOfSections * sizeof(IMAGE_SECTION_HEADER) <= hdr.size()) {
-                        const auto* secs = reinterpret_cast<const IMAGE_SECTION_HEADER*>(hdr.data() + secOff);
-                        uint64_t peEnd = 0;
-                        for (uint16_t s = 0; s < fh.NumberOfSections; ++s) {
-                            uint64_t e = (uint64_t)secs[s].PointerToRawData + secs[s].SizeOfRawData;
-                            if (e > peEnd) peEnd = e;
-                        }
-                        if (peEnd > 0 && peEnd < (uint64_t)totalSz && ((uint64_t)totalSz - peEnd) >= 4 * 1024 * 1024) {
-                            readBytes = static_cast<size_t>(std::min<uint64_t>(peEnd, (uint64_t)max_mb * 1024ULL * 1024ULL));
-                        }
-                    }
-                }
-            }
-        }
-        f.clear();
-        f.seekg(0, std::ios::beg);
-    }
-
-    std::vector<uint8_t> buf(readBytes);
-    if (!f.read(reinterpret_cast<char*>(buf.data()), readBytes)) return {};
-    auto res = ScanBuffer(buf.data(), buf.size(), false);
+    auto buf = ReadFileBytesCached(path, max_mb * 1024ULL * 1024ULL);
+    if (!buf || buf->empty()) return {};
+    auto res = ScanBuffer(buf->data(), buf->size(), false);
     {
         std::lock_guard<std::mutex> lk(s_file_cache_mtx);
+        if (s_file_cache.size() >= 4096) s_file_cache.clear();
         s_file_cache[key] = res;
     }
     return res;
@@ -810,7 +779,7 @@ size_t YaraEngine::UpdateRulesFromCloud(const std::filesystem::path& rules_dir) 
         L"Windows_Trojan_Njrat.yar",
         L"Multi_Trojan_SparkRat.yar",
         L"Windows_Trojan_XWorm.yar",
-        L"Windows_Trojan_Arechclient2.yar",
+        XOR_W(L"Windows_Trojan_Arechclient2.yar"),
         L"Windows_Trojan_Havoc.yar",
         L"Windows_Trojan_BruteRatel.yar",
         L"Multi_Trojan_Mythic.yar",

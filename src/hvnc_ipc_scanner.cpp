@@ -122,9 +122,9 @@ void HvncAndIpcScanner::ScanNamedPipesForRatIpc(std::vector<Finding>& out) const
     if (hFind == INVALID_HANDLE_VALUE) return;
 
     static const std::vector<std::pair<std::regex, std::string>> pipeRules = {
-        {std::regex(R"(^webrat_abe_[0-9]+$)", std::regex::icase), "WebRAT_v2.AppBoundEncryption_InjectPipe"},
-        {std::regex(R"(^(p3inject|rosen_).*)", std::regex::icase), "Rosen.Crypter.NamedPipeInjection"},
-        {std::regex(R"(.*(xworm|remcos|asyncrat|quasar|venomrat|xenorat|dcrat|njrat|pulsarrat|liberium|liberix|sheetrat|purehvnc|orcus|nanocore|boratrat|bitrat|sectop|arechclient).*)", std::regex::icase), "RAT.NamedPipe_IPC"},
+        {std::regex(XOR_A(R"(^webrat_abe_[0-9]+$)"), std::regex::icase), "WebRAT_v2.AppBoundEncryption_InjectPipe"},
+        {std::regex(XOR_A(R"(^(p3inject|rosen_).*)"), std::regex::icase), "Rosen.Crypter.NamedPipeInjection"},
+        {std::regex(XOR_A(R"(.*(xworm|remcos|asyncrat|quasar|venomrat|xenorat|dcrat|njrat|pulsarrat|liberium|liberix|sheetrat|purehvnc|orcus|nanocore|boratrat|bitrat|sectop|arechclient).*)"), std::regex::icase), "RAT.NamedPipe_IPC"},
         {std::regex(R"(^(msagent_[0-9a-f]+|postex_[0-9a-f]+|status_[0-9a-f]+|msse-[0-9]+-server)$)", std::regex::icase), "CobaltStrike.BeaconPipe"},
         {std::regex(R"(^(badger_[0-9a-f]+|havoc_[0-9a-f]+|adaptix_[0-9a-f]+)$)", std::regex::icase), "C2Framework.AgentPipe"},
         {std::regex(R"(^ANTIRAT_SELFTEST_RAT_PIPE$)", std::regex::icase), "AntiRAT.SelfTest.Pipe"}
@@ -213,16 +213,19 @@ void HvncAndIpcScanner::ScanLiveRatMutexes(std::vector<Finding>& out) const {
     if (mutantTypeIdx == 0xFFFF) return;
 
     static const std::vector<std::pair<std::regex, std::string>> mutexSignatures = {
-        {std::regex(R"(^WEBR_[0-9A-Za-z]{6,24}(_wd)?$)"), "WebRAT_v2.Mutex"},
-        {std::regex(R"(.*(Liberium|Liberix|NonEuclid|ShadowRoot|SheetRAT).*)", std::regex::icase), "Liberium_SheetRAT.Mutex"},
-        {std::regex(R"(.*(Mutex_RemWatchdog|Remcos_Mutex|Remcos[-_]).*)", std::regex::icase), "Remcos.Mutex"},
-        {std::regex(R"(.*(AsyncMutex_|AsyncRAT).*)", std::regex::icase), "AsyncRAT.Mutex"},
-        {std::regex(R"(.*(Quasar_Mutex_|Pulsar_Mutex_|VenomRAT).*)", std::regex::icase), "Quasar_Pulsar_Venom.Mutex"},
-        {std::regex(R"(.*(DcRatMutex|DCRAT).*)", std::regex::icase), "DCRat.Mutex"},
-        {std::regex(R"(.*(PureHVNC|OrcusRAT|NanoCore|BoratRat|BitRAT|SectopRAT|ArechClient).*)", std::regex::icase), "Modern.RAT.Mutex"},
-        {std::regex(R"(.*(XWorm|XenoRAT|NjRAT|LimeRAT|Warzone).*)", std::regex::icase), "Known.RAT.Mutex"},
-        {std::regex(R"(^OpenRatInst$)"), "OpenRAT.Mutex"},
-        {std::regex(R"(^WinHostService_.{1,40}$)"), "Bat_sRAT_Vanish.Mutex"},
+        {std::regex(XOR_A(R"(^WEBR_[0-9A-Za-z]{6,24}(_wd)?$)")), "WebRAT_v2.Mutex"},
+        {std::regex(XOR_A(R"(.*(Liberium|Liberix|NonEuclid|ShadowRoot|SheetRAT).*)"), std::regex::icase), "Liberium_SheetRAT.Mutex"},
+        {std::regex(XOR_A(R"(.*(Mutex_RemWatchdog|Remcos_Mutex|Remcos[-_]).*)"), std::regex::icase), "Remcos.Mutex"},
+        {std::regex(XOR_A(R"(.*(AsyncMutex_|AsyncRAT).*)"), std::regex::icase), "AsyncRAT.Mutex"},
+        {std::regex(XOR_A(R"(.*(Quasar_Mutex_|Pulsar_Mutex_|VenomRAT).*)"), std::regex::icase), "Quasar_Pulsar_Venom.Mutex"},
+        {std::regex(XOR_A(R"(.*(DcRatMutex|DCRAT).*)"), std::regex::icase), "DCRat.Mutex"},
+        {std::regex(XOR_A(R"(.*(PureHVNC|OrcusRAT|NanoCore|BoratRat|BitRAT|SectopRAT|ArechClient).*)"), std::regex::icase), "Modern.RAT.Mutex"},
+        {std::regex(XOR_A(R"(.*(XWorm|XenoRAT|NjRAT|LimeRAT|Warzone).*)"), std::regex::icase), "Known.RAT.Mutex"},
+        {std::regex(XOR_A(R"(^OpenRatInst$)")), "OpenRAT.Mutex"},
+        {std::regex(XOR_A(R"(^WinHostService_.{1,40}$)")), "Bat_sRAT_Vanish.Mutex"},
+        {std::regex(XOR_A(R"(^(Global\\|Local\\)?GomoRat_(ExplorerReset|UM2?|U)$)"), std::regex::icase), "GomoRAT_LiberiumRecode.IPC"},
+        {std::regex(XOR_A(R"(^(Global\\|Local\\)?CatCryptMutex$)"), std::regex::icase), "CatLocker_Winlocker.Mutex"},
+        {std::regex(XOR_A(R"(^stadrmoOn1$)")), "PureRAT_v4.Mutex"},
         {std::regex(R"(.*ANTIRAT_SELFTEST_RAT_MUTEX.*)", std::regex::icase), "AntiRAT.SelfTest.Mutex"}
     };
 
@@ -309,16 +312,40 @@ void HvncAndIpcScanner::ScanHiddenProcesses(std::vector<Finding>& out) const {
     std::set<uint32_t> snap1 = takeSnapPids();
     if (snap1.empty()) return;
 
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    auto pNtQuerySys = reinterpret_cast<FnNtQuerySystemInformation>(
+        reinterpret_cast<void*>(GetProcAddress(hNtdll, "NtQuerySystemInformation"))
+    );
+    if (!pNtQuerySys) return;
+
+    ULONG sysSz = 512 * 1024;
+    std::vector<uint8_t> sysBuf(sysSz);
+    ULONG retLen = 0;
+    NTSTATUS st = 0;
+    while ((st = pNtQuerySys(5, sysBuf.data(), sysSz, &retLen)) == (NTSTATUS)0xC0000004L) {
+        sysSz = std::max<ULONG>(sysSz * 2, retLen + 65536);
+        if (sysSz > 32 * 1024 * 1024) return;
+        sysBuf.resize(sysSz);
+    }
+    if (st != 0) return;
+
     std::vector<uint32_t> cands;
-    for (uint32_t pid = 8; pid <= 65532; pid += 4) {
-        if (snap1.count(pid) > 0) continue;
-        HANDLE hP = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!hP) continue;
-        DWORD ec = 0;
-        if (GetExitCodeProcess(hP, &ec) && ec == STILL_ACTIVE) {
-            cands.push_back(pid);
+    size_t off = 0;
+    while (off + sizeof(SYSTEM_PROCESS_INFORMATION) <= sysBuf.size()) {
+        const auto* spi = reinterpret_cast<const SYSTEM_PROCESS_INFORMATION*>(sysBuf.data() + off);
+        uint32_t pid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(spi->UniqueProcessId));
+        if (pid > 4 && snap1.count(pid) == 0) {
+            HANDLE hP = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hP) {
+                DWORD ec = 0;
+                if (GetExitCodeProcess(hP, &ec) && ec == STILL_ACTIVE) {
+                    cands.push_back(pid);
+                }
+                CloseHandle(hP);
+            }
         }
-        CloseHandle(hP);
+        if (spi->NextEntryOffset == 0) break;
+        off += spi->NextEntryOffset;
     }
     if (cands.empty()) return;
 

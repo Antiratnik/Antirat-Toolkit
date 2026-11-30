@@ -3,6 +3,8 @@
 #include "pe_trust.hpp"
 #include <aclapi.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
+#include <dpapi.h>
 #include <objbase.h>
 #include <wbemidl.h>
 #include <tlhelp32.h>
@@ -59,6 +61,70 @@ void ApplyKeyedStreamXor(uint8_t* data, size_t len, const uint8_t key[32]) {
 
 bool GenerateCsprngBytes(uint8_t* out, size_t len) {
     return BCryptGenRandom(nullptr, out, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+}
+
+bool DpapiProtectBytes(const uint8_t* data, size_t len, std::vector<uint8_t>& outBlob) {
+    DATA_BLOB inBlob{};
+    inBlob.pbData = const_cast<BYTE*>(data);
+    inBlob.cbData = static_cast<DWORD>(len);
+    DATA_BLOB out{};
+    if (!CryptProtectData(&inBlob, L"AntiRAT_ARQ3", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        return false;
+    }
+    outBlob.assign(out.pbData, out.pbData + out.cbData);
+    LocalFree(out.pbData);
+    return !outBlob.empty();
+}
+
+bool DpapiUnprotectBytes(const uint8_t* blob, size_t len, std::vector<uint8_t>& outPlain) {
+    DATA_BLOB inBlob{};
+    inBlob.pbData = const_cast<BYTE*>(blob);
+    inBlob.cbData = static_cast<DWORD>(len);
+    DATA_BLOB out{};
+    if (!CryptUnprotectData(&inBlob, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        return false;
+    }
+    outPlain.assign(out.pbData, out.pbData + out.cbData);
+    LocalFree(out.pbData);
+    return !outPlain.empty();
+}
+
+void GrantAdminsAndSystemDacl(const std::wstring& path) {
+    PSID pAdmins = nullptr;
+    PSID pSystem = nullptr;
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    if (!AllocateAndInitializeSid(&ntAuth, 2, SECURITY_BUILTIN_DOMAIN_RID,
+                                  DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &pAdmins)) {
+        return;
+    }
+    if (!AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &pSystem)) {
+        FreeSid(pAdmins);
+        return;
+    }
+    EXPLICIT_ACCESSW ea[2]{};
+    ea[0].grfAccessPermissions = GENERIC_ALL;
+    ea[0].grfAccessMode = SET_ACCESS;
+    ea[0].grfInheritance = NO_INHERITANCE;
+    ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[0].Trustee.ptstrName = static_cast<LPWSTR>(pAdmins);
+
+    ea[1].grfAccessPermissions = GENERIC_ALL;
+    ea[1].grfAccessMode = SET_ACCESS;
+    ea[1].grfInheritance = NO_INHERITANCE;
+    ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[1].Trustee.ptstrName = static_cast<LPWSTR>(pSystem);
+
+    PACL pAcl = nullptr;
+    if (SetEntriesInAclW(2, ea, nullptr, &pAcl) == ERROR_SUCCESS && pAcl) {
+        std::wstring mut = path;
+        SetNamedSecurityInfoW(mut.data(), SE_FILE_OBJECT,
+                              DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                              nullptr, nullptr, pAcl, nullptr);
+        LocalFree(pAcl);
+    }
+    FreeSid(pAdmins);
+    FreeSid(pSystem);
 }
 
 std::string GenerateShortId() {
@@ -157,6 +223,13 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
     std::vector<RemediationRecord> logs;
     if (findings.empty()) return logs;
 
+    size_t totalSteps = std::max<size_t>(1, findings.size() + 2);
+    size_t curStep = 0;
+    auto emitCleanProgress = [&](const std::string& label) {
+        if (curStep < totalSteps) ++curStep;
+        std::cout << "[CLEAN_PROGRESS] " << curStep << "/" << totalSteps << " " << label << "\n";
+    };
+
     std::set<uint32_t> targetPids;
     for (const auto& f : findings) {
         if (f.pid != 0 && f.pid != GetCurrentProcessId()) {
@@ -165,6 +238,7 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
     }
 
     if (!targetPids.empty()) {
+        emitCleanProgress("Заморозка и остановка процессов угроз...");
         auto allProcs = EnumerateProcessesWithCmdline();
         bool added = true;
         while (added) {
@@ -217,7 +291,7 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
             CloseHandle(entry.h);
             std::string note = killed
                 ? (std::string("Процесс заморожен") +
-                   (entry.disarmedBsod ? ", снята BSOD-защита BreakOnTermination" : "") +
+                   (entry.disarmedBsod ? ", снята ядерная BSOD-защита" : "") +
                    " и завершён")
                 : "Не удалось завершить процесс";
             logs.push_back({"PID " + std::to_string(entry.pid), "ProcessTreeKill", killed != FALSE, note});
@@ -227,6 +301,7 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
     std::set<std::wstring> handledServices;
     for (const auto& f : findings) {
         if (!f.service_name.empty() && handledServices.insert(f.service_name).second) {
+            emitCleanProgress("Удаление службы: " + WideToUtf8(f.service_name));
             std::string msg;
             bool ok = StopAndDeleteService(f.service_name, msg);
             logs.push_back({WideToUtf8(f.service_name), f.family, ok, msg});
@@ -236,6 +311,7 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
     std::set<std::wstring> handledTasks;
     for (const auto& f : findings) {
         if (!f.task_name.empty() && handledTasks.insert(ToLowerW(f.task_name)).second) {
+            emitCleanProgress("Удаление задачи: " + WideToUtf8(f.task_name));
             std::string msg;
             bool ok = DeleteScheduledTask(f.task_name, msg);
             logs.push_back({"Task " + WideToUtf8(f.task_name), f.family, ok, msg});
@@ -244,20 +320,24 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
 
     for (const auto& f : findings) {
         if (f.category == Category::WMI_SUBSCRIPTION && !f.wmi_object_path.empty()) {
+            emitCleanProgress("Очистка WMI-подписки...");
             std::string msg;
             bool ok = DeleteWmiSubscription(f.wmi_object_path, msg);
             logs.push_back({f.target, f.family, ok, msg});
         } else if (f.category == Category::DEFENDER_TAMPER) {
+            emitCleanProgress("Удаление исключения Defender...");
             std::string msg;
             bool ok = CleanDefenderExclusion(f, msg);
             logs.push_back({f.target, f.family, ok, msg});
         } else if ((f.category == Category::REGISTRY_PERSIST ||
                     f.category == Category::COM_UAC_HIJACK ||
                     f.category == Category::SYSTEM_POLICY_SABOTAGE) && !f.reg_subkey.empty()) {
+            emitCleanProgress("Очистка реестра: " + WideToUtf8(f.reg_value.empty() ? f.reg_subkey : f.reg_value));
             std::string msg;
             bool ok = CleanRegistryFinding(f, msg);
             logs.push_back({f.target, f.family, ok, msg});
         } else if (f.category == Category::HOSTS_HIJACK) {
+            emitCleanProgress("Очистка файла hosts...");
             std::string msg;
             bool ok = CleanHostsFinding(f, msg);
             logs.push_back({f.target, f.family, ok, msg});
@@ -267,6 +347,7 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
     std::set<std::wstring> handledUsbRoots;
     for (const auto& f : findings) {
         if (!f.unhide_dir_path.empty() && handledUsbRoots.insert(ToLowerW(f.unhide_dir_path)).second) {
+            emitCleanProgress("Восстановление скрытых папок...");
             std::string msg;
             bool ok = UnhideUsbDirectories(f.unhide_dir_path, msg);
             logs.push_back({WideToUtf8(f.unhide_dir_path), f.family, ok, msg});
@@ -281,6 +362,7 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
             if (tr == TrustStatus::TRUSTED_MICROSOFT || tr == TrustStatus::TRUSTED_THIRD_PARTY) return;
         }
         if (!handledFiles.insert(ToLowerW(path)).second) return;
+        emitCleanProgress("Изоляция в карантин: " + WideToUtf8(std::filesystem::path(path).filename().wstring()));
         std::string msg;
         bool ok = QuarantineFile(path, fam, msg);
         logs.push_back({WideToUtf8(path), fam, ok, msg});
@@ -288,6 +370,21 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
 
     for (const auto& f : findings) {
         if (f.category == Category::HOSTS_HIJACK) continue;
+        if (f.family == "RAT.DiscordClientInjection" && !f.file_path.empty()) {
+            std::string qmsg;
+            bool ok = QuarantineFile(f.file_path, f.family, qmsg);
+            HANDLE hClean = CreateFileW(f.file_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (hClean != INVALID_HANDLE_VALUE) {
+                const char cleanBody[] = "module.exports = require('./core.asar');\n";
+                DWORD wr = 0;
+                WriteFile(hClean, cleanBody, sizeof(cleanBody) - 1, &wr, nullptr);
+                CloseHandle(hClean);
+                qmsg += " + восстановлен чистый loader Discord";
+            }
+            logs.push_back({WideToUtf8(f.file_path), f.family, ok, qmsg});
+            continue;
+        }
         queueFile(f.file_path, f.family);
         queueFile(f.secondary_file_path, f.family);
     }
@@ -302,6 +399,22 @@ std::vector<RemediationRecord> Remediator::ExecuteBatch(const std::vector<Findin
             if (std::filesystem::exists(parentDir, ec) && std::filesystem::is_empty(parentDir, ec)) {
                 std::filesystem::remove(parentDir, ec);
             }
+        }
+    }
+
+    bool hasWinlocker = false;
+    for (const auto& f : findings) {
+        if (f.category == Category::WINLOCKER_THREAT) {
+            hasWinlocker = true;
+            break;
+        }
+    }
+    if (hasWinlocker) {
+        std::vector<std::string> repLogs;
+        int nRep = RepairBrokenWindowsPolicies(repLogs);
+        if (nRep > 0) {
+            logs.push_back({"Winlocker.SystemRepair", "PolicyAndShellRepair", true,
+                            "Восстановлены политики/оболочка после блокировщика (" + std::to_string(nRep) + ")"});
         }
     }
 
@@ -409,15 +522,18 @@ bool Remediator::QuarantineFile(const std::wstring& src_path, const std::string&
         return unlinked != FALSE;
     }
 
-    std::wstring mutablePath = src_path;
-    SetNamedSecurityInfoW(mutablePath.data(), SE_FILE_OBJECT,
-                          DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                          nullptr, nullptr, nullptr, nullptr);
     SetFileAttributesW(src_path.c_str(), FILE_ATTRIBUTE_NORMAL);
 
     HANDLE hSrc = CreateFileW(src_path.c_str(), GENERIC_READ,
                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hSrc == INVALID_HANDLE_VALUE) {
+        GrantAdminsAndSystemDacl(src_path);
+        SetFileAttributesW(src_path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        hSrc = CreateFileW(src_path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    }
     if (hSrc == INVALID_HANDLE_VALUE) {
         msg = "Нет доступа на чтение файла для карантина";
         return false;
@@ -434,13 +550,19 @@ bool Remediator::QuarantineFile(const std::wstring& src_path, const std::string&
     GetFileSizeEx(hSrc, &fileSz);
     size_t saveSz = static_cast<size_t>(std::min<uint64_t>((uint64_t)std::max<LONGLONG>(0, fileSz.QuadPart), 64ULL * 1024 * 1024));
     std::vector<uint8_t> raw(saveSz);
-    DWORD gotBytes = 0;
-    if (saveSz > 0 && (!ReadFile(hSrc, raw.data(), (DWORD)saveSz, &gotBytes, nullptr) || gotBytes == 0)) {
-        CloseHandle(hSrc);
-        msg = "Ошибка чтения тела файла";
-        return false;
+    size_t gotTotal = 0;
+    while (gotTotal < saveSz) {
+        DWORD chunkGot = 0;
+        DWORD want = static_cast<DWORD>(std::min<size_t>(1024 * 1024, saveSz - gotTotal));
+        if (!ReadFile(hSrc, raw.data() + gotTotal, want, &chunkGot, nullptr)) {
+            CloseHandle(hSrc);
+            msg = "Ошибка чтения тела файла";
+            return false;
+        }
+        if (chunkGot == 0) break;
+        gotTotal += chunkGot;
     }
-    raw.resize(gotBytes);
+    raw.resize(gotTotal);
     CloseHandle(hSrc);
 
     SetFileAttributesW(src_path.c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -451,22 +573,38 @@ bool Remediator::QuarantineFile(const std::wstring& src_path, const std::string&
         msg = "Ошибка генерации криптографического ключа карантина";
         return false;
     }
+    std::vector<uint8_t> dpapiKey;
+    if (!DpapiProtectBytes(fileKey, sizeof(fileKey), dpapiKey) || dpapiKey.size() > 65536) {
+        msg = "Ошибка защиты ключа карантина (DPAPI)";
+        return false;
+    }
     if (!raw.empty()) {
         ApplyKeyedStreamXor(raw.data(), raw.size(), fileKey);
     }
+    SecureZeroMemory(fileKey, sizeof(fileKey));
 
     std::string qid = GenerateShortId();
     std::filesystem::path qfile = qdir_ / (qid + ".quar");
     std::ofstream out(qfile, std::ios::binary);
-    const char magic[4] = {'A', 'R', 'Q', '2'};
-    if (!out || !out.write(magic, 4) || !out.write(reinterpret_cast<const char*>(fileKey), 32) ||
-        (!raw.empty() && !out.write(reinterpret_cast<const char*>(raw.data()), raw.size()))) {
+    const char magic[4] = {'A', 'R', 'Q', '3'};
+    uint32_t blobLen = static_cast<uint32_t>(dpapiKey.size());
+    if (!out || !out.write(magic, 4) ||
+        !out.write(reinterpret_cast<const char*>(&blobLen), sizeof(blobLen)) ||
+        !out.write(reinterpret_cast<const char*>(dpapiKey.data()), static_cast<std::streamsize>(dpapiKey.size())) ||
+        (!raw.empty() && !out.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size())))) {
+        out.close();
+        std::error_code rmEc;
+        std::filesystem::remove(qfile, rmEc);
         msg = "Не удалось записать контейнер карантина";
         return false;
     }
     out.close();
 
     bool deletedNow = (DeleteFileW(src_path.c_str()) != FALSE);
+    if (!deletedNow) {
+        GrantAdminsAndSystemDacl(src_path);
+        deletedNow = (DeleteFileW(src_path.c_str()) != FALSE);
+    }
     if (!deletedNow) {
         std::wstring renamed = src_path + L".deleted_" + Utf8ToWide(qid);
         if (MoveFileExW(src_path.c_str(), renamed.c_str(), MOVEFILE_REPLACE_EXISTING)) {
@@ -477,7 +615,9 @@ bool Remediator::QuarantineFile(const std::wstring& src_path, const std::string&
             deletedNow = true;
             msg = "Скопирован в карантин [" + qid + "] и поставлен на удаление при перезагрузке";
         } else {
-            msg = "Скопирован в карантин [" + qid + "], но удаление заблокировано (нужны права Администратора)";
+            std::error_code rmEc;
+            std::filesystem::remove(qfile, rmEc);
+            msg = "Не удалось удалить исходный файл (нужны права Администратора)";
             return false;
         }
     } else {
@@ -763,7 +903,24 @@ bool Remediator::RestoreById(const std::string& id, std::string& out_msg) {
         qf.close();
 
         std::vector<uint8_t> plain;
-        if (buf.size() >= 36 && std::memcmp(buf.data(), "ARQ2", 4) == 0) {
+        if (buf.size() >= 8 && std::memcmp(buf.data(), "ARQ3", 4) == 0) {
+            uint32_t blobLen = 0;
+            std::memcpy(&blobLen, buf.data() + 4, 4);
+            if (blobLen == 0 || blobLen > 65536 || 8ULL + blobLen > buf.size()) {
+                out_msg = "Повреждён заголовок DPAPI-контейнера ARQ3";
+                return false;
+            }
+            std::vector<uint8_t> keyVec;
+            if (!DpapiUnprotectBytes(buf.data() + 8, blobLen, keyVec) || keyVec.size() != 32) {
+                out_msg = "Не удалось расшифровать ключ карантина (DPAPI)";
+                return false;
+            }
+            plain.assign(buf.begin() + 8 + blobLen, buf.end());
+            if (!plain.empty()) {
+                ApplyKeyedStreamXor(plain.data(), plain.size(), keyVec.data());
+            }
+            SecureZeroMemory(keyVec.data(), keyVec.size());
+        } else if (buf.size() >= 36 && std::memcmp(buf.data(), "ARQ2", 4) == 0) {
             uint8_t fileKey[32]{};
             std::memcpy(fileKey, buf.data() + 4, 32);
             plain.assign(buf.begin() + 36, buf.end());
@@ -773,6 +930,15 @@ bool Remediator::RestoreById(const std::string& id, std::string& out_msg) {
         } else {
             plain = std::move(buf);
             TransformLegacyQuarantineBuffer(plain);
+        }
+
+        std::string expectedSha = ExtractJsonField(targetLine, "sha256");
+        if (expectedSha.size() == 64) {
+            std::string actualSha = Sha256Bytes(plain.data(), plain.size());
+            if (actualSha != expectedSha) {
+                out_msg = "Нарушена целостность контейнера карантина (SHA-256 не совпадает)";
+                return false;
+            }
         }
 
         std::error_code ec;
@@ -824,6 +990,205 @@ bool Remediator::RestoreById(const std::string& id, std::string& out_msg) {
     std::ofstream mf(manifest_path_, std::ios::trunc);
     for (const auto& r : remaining) mf << r << "\n";
     return true;
+}
+
+int Remediator::RepairBrokenWindowsPolicies(std::vector<std::string>& out_logs) {
+    int fixed = 0;
+    struct PolicyDwordFix {
+        HKEY root;
+        const wchar_t* rootName;
+        const wchar_t* subkey;
+        std::wstring valName;
+        DWORD desiredVal;
+        bool removeInstead;
+        const char* label;
+    };
+
+    static const PolicyDwordFix fixes[] = {
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   XOR_W(L"DisableTaskMgr"),       0, true,  "Разблокирован Диспетчер задач (HKCU)"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   XOR_W(L"DisableTaskMgr"),       0, true,  "Разблокирован Диспетчер задач (HKLM)"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   XOR_W(L"DisableRegistryTools"), 0, true,  "Разблокирован редактор реестра regedit (HKCU)"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   XOR_W(L"DisableRegistryTools"), 0, true,  "Разблокирован редактор реестра regedit (HKLM)"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Policies\\Microsoft\\Windows\\System",                   XOR_W(L"DisableCMD"),           0, true,  "Разблокирована командная строка cmd.exe (HKCU)"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Policies\\Microsoft\\Windows\\System",                   XOR_W(L"DisableCMD"),           0, true,  "Разблокирована командная строка cmd.exe (HKLM)"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoRun",                0, true,  "Восстановлено меню Выполнить Win+R"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoFolderOptions",      0, true,  "Восстановлены параметры папок Проводника"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoControlPanel",       0, true,  "Разблокирована Панель управления / Параметры"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoViewContextMenu",    0, true,  "Восстановлено контекстное меню рабочего стола"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   L"DisableLockWorkstation",0, true,  "Разблокирована блокировка сеанса Win+L"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   L"DisableChangePassword", 0, true,  "Разблокирована смена пароля Windows"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   L"HideFastUserSwitching", 0, true,  "Восстановлено переключение пользователей"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoLogoff",             0, true,  "Восстановлен выход из системы (Logoff)"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoClose",              0, true,  "Восстановлены кнопки выключения и перезагрузки"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"DisallowRun",          0, true,  "Снят запрет запуска приложений (DisallowRun HKCU)"},
+        {HKEY_CURRENT_USER,  L"HKCU", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"RestrictRun",          0, true,  "Снят белый список запуска (RestrictRun HKCU)"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",   L"EnableLUA",            1, false, "Восстановлен контроль учётных записей UAC (EnableLUA=1)"},
+        {HKEY_LOCAL_MACHINE, L"HKLM", L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",                  L"DisableAntiSpyware",   0, true,  "Снята блокировка Windows Defender (DisableAntiSpyware)"},
+    };
+
+    for (const auto& fx : fixes) {
+        if (fx.root == HKEY_LOCAL_MACHINE && !IsProcessElevated()) continue;
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(fx.root, fx.subkey, 0, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS) {
+            continue;
+        }
+        DWORD cur = 0, sz = sizeof(cur), tp = 0;
+        if (RegQueryValueExW(hKey, fx.valName.c_str(), nullptr, &tp, reinterpret_cast<LPBYTE>(&cur), &sz) == ERROR_SUCCESS &&
+            tp == REG_DWORD && cur != fx.desiredVal) {
+            LONG rc = fx.removeInstead
+                ? RegDeleteValueW(hKey, fx.valName.c_str())
+                : RegSetValueExW(hKey, fx.valName.c_str(), 0, REG_DWORD, reinterpret_cast<const BYTE*>(&fx.desiredVal), sizeof(DWORD));
+            if (rc == ERROR_SUCCESS) {
+                ++fixed;
+                out_logs.push_back(fx.label);
+            }
+        }
+        RegCloseKey(hKey);
+    }
+
+    if (IsProcessElevated()) {
+        HKEY hExe = nullptr;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L".exe", 0, KEY_READ | KEY_SET_VALUE, &hExe) == ERROR_SUCCESS) {
+            wchar_t val[256]{};
+            DWORD sz = sizeof(val) - sizeof(wchar_t), tp = 0;
+            if (RegQueryValueExW(hExe, nullptr, nullptr, &tp, reinterpret_cast<LPBYTE>(val), &sz) == ERROR_SUCCESS &&
+                tp == REG_SZ && ToLowerW(val) != L"exefile") {
+                const wchar_t def[] = L"exefile";
+                if (RegSetValueExW(hExe, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(def), sizeof(def)) == ERROR_SUCCESS) {
+                    ++fixed;
+                    out_logs.push_back("Восстановлена системная ассоциация файлов .exe");
+                }
+            }
+            RegCloseKey(hExe);
+        }
+        HKEY hCmd = nullptr;
+        if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"exefile\\shell\\open\\command", 0, KEY_READ | KEY_SET_VALUE, &hCmd) == ERROR_SUCCESS) {
+            wchar_t val[512]{};
+            DWORD sz = sizeof(val) - sizeof(wchar_t), tp = 0;
+            if (RegQueryValueExW(hCmd, nullptr, nullptr, &tp, reinterpret_cast<LPBYTE>(val), &sz) == ERROR_SUCCESS &&
+                tp == REG_SZ && std::wstring(val) != L"\"%1\" %*") {
+                const wchar_t def[] = L"\"%1\" %*";
+                if (RegSetValueExW(hCmd, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(def), sizeof(def)) == ERROR_SUCCESS) {
+                    ++fixed;
+                    out_logs.push_back("Восстановлена команда запуска исполняемых файлов exefile");
+                }
+            }
+            RegCloseKey(hCmd);
+        }
+
+        const wchar_t* wlSubkey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
+        HKEY hWlLm = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, wlSubkey, 0, KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY, &hWlLm) == ERROR_SUCCESS) {
+            wchar_t shVal[512]{};
+            DWORD ssz = sizeof(shVal) - sizeof(wchar_t), stp = 0;
+            if (RegQueryValueExW(hWlLm, L"Shell", nullptr, &stp, reinterpret_cast<LPBYTE>(shVal), &ssz) == ERROR_SUCCESS && stp == REG_SZ) {
+                std::wstring shLow = ToLowerW(shVal);
+                if (shLow != L"explorer.exe" && shLow != L"c:\\windows\\explorer.exe") {
+                    const wchar_t defShell[] = L"explorer.exe";
+                    if (RegSetValueExW(hWlLm, L"Shell", 0, REG_SZ, reinterpret_cast<const BYTE*>(defShell), sizeof(defShell)) == ERROR_SUCCESS) {
+                        ++fixed;
+                        out_logs.push_back("Восстановлен системный Winlogon\\Shell (explorer.exe)");
+                    }
+                }
+            }
+            wchar_t uiVal[512]{};
+            DWORD usz = sizeof(uiVal) - sizeof(wchar_t), utp = 0;
+            if (RegQueryValueExW(hWlLm, L"Userinit", nullptr, &utp, reinterpret_cast<LPBYTE>(uiVal), &usz) == ERROR_SUCCESS && utp == REG_SZ) {
+                std::wstring uiLow = ToLowerW(uiVal);
+                if (uiLow != L"c:\\windows\\system32\\userinit.exe," && uiLow != L"c:\\windows\\system32\\userinit.exe") {
+                    const wchar_t defUi[] = L"C:\\Windows\\system32\\userinit.exe,";
+                    if (RegSetValueExW(hWlLm, L"Userinit", 0, REG_SZ, reinterpret_cast<const BYTE*>(defUi), sizeof(defUi)) == ERROR_SUCCESS) {
+                        ++fixed;
+                        out_logs.push_back("Восстановлен системный Winlogon\\Userinit");
+                    }
+                }
+            }
+            RegCloseKey(hWlLm);
+        }
+        HKEY hCtrl = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control", 0, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &hCtrl) == ERROR_SUCCESS) {
+            HKEY hTestSb = nullptr;
+            bool hasSafeBoot = (RegOpenKeyExW(hCtrl, L"SafeBoot", 0, KEY_READ, &hTestSb) == ERROR_SUCCESS);
+            if (hTestSb) RegCloseKey(hTestSb);
+            HKEY hBakSb = nullptr;
+            bool hasUxbak = (RegOpenKeyExW(hCtrl, XOR_W(L"SafeBoot.uxbak").c_str(), 0, KEY_READ, &hBakSb) == ERROR_SUCCESS);
+            if (hBakSb) RegCloseKey(hBakSb);
+            if (!hasSafeBoot && hasUxbak) {
+                using FnRegRenameKey = LONG(WINAPI*)(HKEY, LPCWSTR, LPCWSTR);
+                if (HMODULE hAdv = GetModuleHandleW(L"advapi32.dll")) {
+                    auto pRename = reinterpret_cast<FnRegRenameKey>(reinterpret_cast<void*>(GetProcAddress(hAdv, "RegRenameKey")));
+                    if (pRename && pRename(hCtrl, XOR_W(L"SafeBoot.uxbak").c_str(), L"SafeBoot") == ERROR_SUCCESS) {
+                        ++fixed;
+                        out_logs.push_back("Восстановлен переименованный раздел SafeBoot (безопасный режим Windows)");
+                    }
+                }
+            }
+            RegCloseKey(hCtrl);
+        }
+    }
+
+    HKEY hWlCu = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", 0, KEY_READ | KEY_SET_VALUE, &hWlCu) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(hWlCu, L"Shell", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            if (RegDeleteValueW(hWlCu, L"Shell") == ERROR_SUCCESS) {
+                ++fixed;
+                out_logs.push_back("Удалена подмена HKCU\\Winlogon\\Shell");
+            }
+        }
+        DWORD ars = 1, arsSz = sizeof(ars), arsTp = 0;
+        if (RegQueryValueExW(hWlCu, L"AutoRestartShell", nullptr, &arsTp, reinterpret_cast<LPBYTE>(&ars), &arsSz) == ERROR_SUCCESS &&
+            arsTp == REG_DWORD && ars == 0) {
+            if (RegDeleteValueW(hWlCu, L"AutoRestartShell") == ERROR_SUCCESS) {
+                ++fixed;
+                out_logs.push_back("Удалена блокировка автоперезапуска проводника (AutoRestartShell=0)");
+            }
+        }
+        RegCloseKey(hWlCu);
+    }
+
+    bool explorerRunningInSession = false;
+    DWORD selfSession = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &selfSession);
+    HANDLE hExpSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hExpSnap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(hExpSnap, &pe)) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+                    DWORD pSid = 0;
+                    if (ProcessIdToSessionId(pe.th32ProcessID, &pSid) && pSid == selfSession) {
+                        explorerRunningInSession = true;
+                        break;
+                    }
+                }
+            } while (Process32NextW(hExpSnap, &pe));
+        }
+        CloseHandle(hExpSnap);
+    }
+
+    const std::wstring trayCls = XOR_W(L"Shell_TrayWnd");
+    HWND hTray = FindWindowW(trayCls.c_str(), nullptr);
+    if (hTray && !IsWindowVisible(hTray)) {
+        ShowWindow(hTray, SW_SHOW);
+        ++fixed;
+        out_logs.push_back("Отображена скрытая панель задач Проводника");
+    } else if (!explorerRunningInSession && !hTray && !GetShellWindow()) {
+        wchar_t winDir[MAX_PATH]{};
+        if (GetWindowsDirectoryW(winDir, MAX_PATH) > 0) {
+            std::wstring expPath = std::wstring(winDir) + L"\\explorer.exe";
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(expPath.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, winDir, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                ++fixed;
+                out_logs.push_back("Перезапущена оболочка рабочего стола explorer.exe");
+            }
+        }
+    }
+    return fixed;
 }
 
 }

@@ -1,5 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
-project(AntiRAT VERSION 1.1.0 LANGUAGES CXX RC)
+﻿cmake_minimum_required(VERSION 3.20)
+project(AntiRAT VERSION 1.2.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -58,7 +58,7 @@ add_executable(antirat_gui WIN32
     src/antirat.rc
 )
 target_compile_options(antirat_gui PRIVATE -O2 -Wall -Wextra)
-target_link_libraries(antirat_gui PRIVATE winhttp advapi32 user32 shell32)
+target_link_libraries(antirat_gui PRIVATE winhttp wintrust bcrypt advapi32 user32 shell32)
 target_link_options(antirat_gui PRIVATE
     -static -static-libgcc -static-libstdc++ -municode
     -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va
@@ -91,6 +91,7 @@ add_executable(antirat_uninstaller WIN32
 )
 target_compile_options(antirat_uninstaller PRIVATE -O2 -Wall -Wextra)
 target_link_libraries(antirat_uninstaller PRIVATE
+    bcrypt
     shell32
     advapi32
     user32
@@ -99,3 +100,4 @@ target_link_options(antirat_uninstaller PRIVATE
     -static -static-libgcc -static-libstdc++ -municode
     -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va
 )
+

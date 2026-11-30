@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -22,7 +23,7 @@ import capstone
 import dnfile
 import pefile
 import yara
-from Crypto.Cipher import AES, ARC4
+from Crypto.Cipher import AES, ARC4, DES3
 from Crypto.Hash import HMAC, SHA1
 from Crypto.Protocol.KDF import PBKDF2
 from Crypto.Util import Counter
@@ -57,6 +58,7 @@ X509_RAT_CNS = {
     b"Liberix_Server": "Liberium RAT",
     b"PureHVNC": "PureHVNC",
     b"PureCoder": "PureHVNC",
+    b"PureRAT Agent": "PureRAT v4.0",
     b"WorldWind": "WorldWind RAT",
     b"Orcus Server": "Orcus RAT",
     b"BoratRat": "BoratRAT",
@@ -86,6 +88,64 @@ def resolve_die_cli() -> Path | None:
     return None
 
 
+def create_tls_ssl_context() -> ssl.SSLContext:
+    ca_file: str | None = None
+    try:
+        import certifi
+        c_path = certifi.where()
+        if c_path and Path(c_path).is_file():
+            ca_file = c_path
+    except Exception:
+        ca_file = None
+
+    ctx = ssl.create_default_context(cafile=ca_file)
+    if os.name == "nt" and hasattr(ssl, "enum_certificates"):
+        pems: list[str] = []
+        for store_name in ("ROOT", "CA"):
+            try:
+                for cert_der, enc, _ in ssl.enum_certificates(store_name):
+                    if enc == "x509_asn":
+                        pems.append(ssl.DER_cert_to_PEM_cert(cert_der))
+            except Exception:
+                continue
+        if pems:
+            try:
+                ctx.load_verify_locations(cadata="\n".join(pems))
+            except Exception:
+                pass
+    return ctx
+
+
+def _https_fetch_bytes(url: str, timeout: float, max_bytes: int, user_agent: str = "AntiRAT/1.2") -> bytes:
+    if not url.startswith("https://"):
+        raise ValueError("Разрешены только HTTPS-ссылки")
+    ctx = create_tls_ssl_context()
+    headers = {"User-Agent": user_agent}
+    try:
+        import httpx
+        out = bytearray()
+        with httpx.Client(verify=ctx, timeout=timeout, follow_redirects=True, headers=headers) as client:
+            with client.stream("GET", url) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}")
+                if not str(resp.url).startswith("https://"):
+                    raise ValueError("Небезопасный редирект с HTTPS")
+                for chunk in resp.iter_bytes(65536):
+                    out.extend(chunk)
+                    if len(out) > max_bytes:
+                        raise ValueError("Превышен допустимый размер загружаемого файла")
+        return bytes(out)
+    except ImportError:
+        pass
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("Превышен допустимый размер загружаемого файла")
+    return data
+
+
 def download_die_portable(dest_dir: Path | None = None) -> tuple[bool, str]:
     target_root = dest_dir or (get_app_root() / "tools" / "die")
     diec_bin = target_root / "diec.exe"
@@ -94,24 +154,34 @@ def download_die_portable(dest_dir: Path | None = None) -> tuple[bool, str]:
 
     api_url = "https://api.github.com/repos/horsicq/DIE-engine/releases/latest"
     try:
-        req = urllib.request.Request(api_url, headers={"User-Agent": "AntiRAT/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            rel = json.loads(resp.read().decode("utf-8"))
+        rel_raw = _https_fetch_bytes(api_url, timeout=20.0, max_bytes=2 * 1024 * 1024, user_agent="AntiRAT/1.2")
+        rel = json.loads(rel_raw.decode("utf-8"))
 
         dl_url = ""
-        for asset in rel.get("assets", []):
-            name = str(asset.get("name", "")).lower()
-            if "win64_portable" in name and name.endswith(".zip"):
-                dl_url = str(asset.get("browser_download_url", ""))
+        assets = rel.get("assets", []) or []
+        for pat in (
+            r"^die_win64_portable.*\.zip$",
+            r"^die_win64_[0-9]+\.[0-9]+.*\.zip$",
+        ):
+            for asset in assets:
+                name = str(asset.get("name", "")).lower()
+                if "qt6" in name or "arm64" in name:
+                    continue
+                if re.match(pat, name):
+                    dl_url = str(asset.get("browser_download_url", ""))
+                    break
+            if dl_url:
                 break
+        if not dl_url:
+            for asset in assets:
+                name = str(asset.get("name", "")).lower()
+                if "win64" in name and "arm64" not in name and name.endswith(".zip"):
+                    dl_url = str(asset.get("browser_download_url", ""))
+                    break
         if not dl_url or not dl_url.startswith("https://"):
-            return False, "Не найден портативный пакет die_win64_portable в релизах GitHub."
+            return False, "Не найден портативный Windows x64 пакет DIE в релизах GitHub."
 
-        zreq = urllib.request.Request(dl_url, headers={"User-Agent": "AntiRAT/1.0"})
-        with urllib.request.urlopen(zreq, timeout=60) as zresp:
-            zbytes = zresp.read(96 * 1024 * 1024 + 1)
-        if len(zbytes) > 96 * 1024 * 1024:
-            return False, "Превышен допустимый размер архива DIE."
+        zbytes = _https_fetch_bytes(dl_url, timeout=60.0, max_bytes=96 * 1024 * 1024, user_agent="AntiRAT/1.2")
 
         target_root.mkdir(parents=True, exist_ok=True)
         resolved_root = target_root.resolve()
@@ -147,6 +217,232 @@ def download_die_portable(dest_dir: Path | None = None) -> tuple[bool, str]:
         return False, f"Ошибка загрузки Detect It Easy: {exc}"
 
 
+def resolve_ilspy_cli() -> Path | None:
+    env_p = os.environ.get("ANTIRAT_ILSPY_PATH", "").strip()
+    if env_p and Path(env_p).is_file():
+        return Path(env_p)
+    local_cand = get_app_root() / "tools" / "ilspy" / "ilspycmd.exe"
+    if local_cand.is_file():
+        return local_cand
+    found = shutil.which("ilspycmd") or shutil.which("ilspycmd.exe")
+    if found:
+        return Path(found)
+    return None
+
+
+def download_ilspy_portable(dest_dir: Path | None = None) -> tuple[bool, str]:
+    target_root = dest_dir or (get_app_root() / "tools" / "ilspy")
+    ilspy_bin = target_root / "ilspycmd.exe"
+    if ilspy_bin.is_file():
+        return True, f"ILSpy CLI уже установлен ({ilspy_bin})"
+
+    idx_url = "https://api.nuget.org/v3-flatcontainer/ilspycmd.win-x64/index.json"
+    try:
+        meta_raw = _https_fetch_bytes(idx_url, timeout=20.0, max_bytes=2 * 1024 * 1024, user_agent="AntiRAT/1.2")
+        meta = json.loads(meta_raw.decode("utf-8"))
+        versions = [str(v).strip() for v in (meta.get("versions") or []) if str(v).strip()]
+        stable = [v for v in versions if "-" not in v]
+        ver = (stable[-1] if stable else (versions[-1] if versions else "")).lower()
+        if not ver or not re.fullmatch(r"[0-9a-zA-Z._+-]{1,48}", ver):
+            return False, "Не найдена версия ilspycmd.win-x64 в NuGet."
+
+        nupkg_url = f"https://api.nuget.org/v3-flatcontainer/ilspycmd.win-x64/{ver}/ilspycmd.win-x64.{ver}.nupkg"
+        zbytes = _https_fetch_bytes(nupkg_url, timeout=60.0, max_bytes=48 * 1024 * 1024, user_agent="AntiRAT/1.2")
+
+        target_root.mkdir(parents=True, exist_ok=True)
+        resolved_root = target_root.resolve()
+        extracted_ok = False
+        with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.file_size <= 0 or info.file_size > 48 * 1024 * 1024:
+                    continue
+                low_name = info.filename.replace("\\", "/").lower()
+                if not low_name.endswith("/ilspycmd.exe") and low_name != "ilspycmd.exe":
+                    continue
+                raw_bin = zf.read(info)
+                if len(raw_bin) < 64 * 1024 or raw_bin[:2] != b"MZ":
+                    continue
+                tmp_out = resolved_root / "ilspycmd.exe.tmp"
+                tmp_out.write_bytes(raw_bin)
+                tmp_out.replace(ilspy_bin)
+                extracted_ok = True
+                break
+
+        if extracted_ok and ilspy_bin.is_file():
+            return True, f"ILSpy CLI ({ver}) успешно загружен и готов к работе."
+        return False, "Пакет загружен, но ilspycmd.exe внутри не найден."
+    except Exception as exc:
+        return False, f"Ошибка загрузки ILSpy CLI: {exc}"
+
+
+_ILSPY_SKIP_URL_HOSTS = (
+    "microsoft.com",
+    "windows.com",
+    "w3.org",
+    "schemas.microsoft",
+    "purl.org",
+    "wikipedia.org",
+    "github.com/icsharpcode",
+)
+
+_ILSPY_API_HINTS = (
+    ("Hook / Keylogger / BlockInput", re.compile(r"\b(?:SetWindowsHookEx|BlockInput|GetAsyncKeyState|CallNextHookEx)\b")),
+    ("Critical Process (BSOD)", re.compile(r"\b(?:RtlSetProcessIsCritical|NtSetInformationProcess|ZwShutdownSystem)\b")),
+    ("Network C2 Client", re.compile(r"\b(?:TcpClient|WebClient|HttpClient|Socket|IPEndPoint|DownloadString|DownloadData)\b")),
+    ("Payload Execution / Assembly Load", re.compile(r"\b(?:Assembly\.Load|CreateProcess|ProcessStartInfo|FromBase64String|VirtualAlloc)\b")),
+    ("Crypto Vault / Decryptor", re.compile(r"\b(?:AesManaged|RijndaelManaged|TripleDESCryptoServiceProvider|DeriveBytes)\b")),
+    ("Persistence / Winlogon Registry", re.compile(r"\b(?:Registry\.CurrentUser|Registry\.LocalMachine|CurrentVersion\\\\Run|Winlogon)\b", re.IGNORECASE)),
+)
+
+
+def _extract_csharp_preview(cs_code: str, max_chars: int = 6000) -> str:
+    if not cs_code:
+        return ""
+    lines = cs_code.splitlines()
+    picked: list[str] = []
+    cur_chars = 0
+    in_designer_junk = False
+    brace_depth = 0
+    for ln in lines:
+        s = ln.strip()
+        if "void InitializeComponent()" in s:
+            in_designer_junk = True
+            brace_depth = 0
+        if in_designer_junk:
+            brace_depth += s.count("{") - s.count("}")
+            if "}" in s and brace_depth <= 0:
+                in_designer_junk = False
+            continue
+        if not picked and (s.startswith("using ") or s.startswith("[assembly:") or not s):
+            continue
+        if len(ln) > 280:
+            ln = ln[:277] + "..."
+        picked.append(ln)
+        cur_chars += len(ln) + 1
+        if cur_chars >= max_chars:
+            break
+    if not picked:
+        return cs_code[:max_chars]
+    out = "\n".join(picked)
+    if len(cs_code) > len(out):
+        out += "\n// ... (вывод сокращён)"
+    return out
+
+
+def decompile_dotnet_with_ilspy(pe_bytes: bytes, timeout_sec: float = 14.0) -> dict[str, Any]:
+    if not pe_bytes or len(pe_bytes) < 256 or pe_bytes[:2] != b"MZ":
+        return {}
+    if len(pe_bytes) > 16 * 1024 * 1024:
+        return {}
+    ilspy_exe = resolve_ilspy_cli()
+    if ilspy_exe is None:
+        return {}
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="antirat_ilspy_") as td:
+            sample_path = Path(td) / "sample.exe"
+            sample_path.write_bytes(pe_bytes)
+            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            si = None
+            if os.name == "nt":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            proc = subprocess.run(
+                [str(ilspy_exe), str(sample_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                startupinfo=si,
+                creationflags=flags,
+                timeout=timeout_sec,
+            )
+            cs_text = (proc.stdout or "").strip()
+            if not cs_text or len(cs_text) < 40:
+                return {}
+    except Exception:
+        return {}
+
+    if len(cs_text) > 1024 * 1024:
+        cs_text = cs_text[: 1024 * 1024]
+
+    urls: list[str] = []
+    for um in re.finditer(r"https?://[^\s'\"<>\\`\x00-\x1f]{8,220}", cs_text, re.IGNORECASE):
+        cand = um.group(0).rstrip(").,;'\"\\")
+        low_u = cand.lower()
+        if any(b in low_u for b in _ILSPY_SKIP_URL_HOSTS):
+            continue
+        if cand not in urls:
+            urls.append(cand)
+            if len(urls) >= 12:
+                break
+
+    tg_tokens = sorted(set(m.decode("ascii", errors="ignore") for m in TG_TOKEN_RE.findall(cs_text.encode("utf-8", errors="ignore"))))
+    webhooks = sorted(set(m.decode("ascii", errors="ignore") for m in DISCORD_WEBHOOK_RE.findall(cs_text.encode("utf-8", errors="ignore"))))
+
+    indicators: list[str] = []
+    for label, pat in _ILSPY_API_HINTS:
+        if pat.search(cs_text) and label not in indicators:
+            indicators.append(label)
+
+    unlock_literals: list[str] = []
+    low_cs = cs_text.lower()
+    looks_locker = any(
+        k in low_cs
+        for k in (
+            "blockinput",
+            "disabletaskmgr",
+            "winlogon",
+            "setwindowshookex",
+            "windows blocked",
+            "pc is locked",
+            "unlock",
+            "разблок",
+            "парол",
+            "баннер",
+        )
+    )
+    _anti_vm_noise = {
+        "microsoft corporation",
+        "vmware",
+        "virtualbox",
+        "vbox",
+        "qemu",
+        "parallels",
+        "innotek",
+        "bochs",
+        "virtual",
+        "hyper-v",
+    }
+    if looks_locker:
+        for pat in (
+            r'(?:Text|pass\w*|pwd|code|pin|unlock\w*)\s*(?:==|!=|\.)\s*(?:Equals\s*\(\s*)?"([^"\\]{3,36})"',
+            r'"([^"\\]{3,36})"\s*\.\s*Equals\s*\(\s*(?:[^)]*(?:Text|pass\w*|pwd|code|pin|unlock\w*|txt\w*|tb\w*))',
+            r'string\s+\w*(?:pass|pwd|code|pin|unlock)\w*\s*=\s*"([^"\\]{3,36})"',
+        ):
+            for m in re.finditer(pat, cs_text, re.IGNORECASE):
+                lit = m.group(1).strip()
+                if (
+                    len(lit) >= 3
+                    and not lit.startswith(("http", "System.", "Microsoft.", "SOFTWARE\\"))
+                    and lit.lower() not in _anti_vm_noise
+                    and lit not in unlock_literals
+                ):
+                    unlock_literals.append(lit)
+                    if len(unlock_literals) >= 6:
+                        break
+
+    return {
+        "decompiled_chars": len(cs_text),
+        "urls": urls,
+        "telegram_tokens": tg_tokens,
+        "discord_webhooks": webhooks,
+        "indicators": indicators,
+        "unlock_literals": unlock_literals,
+        "csharp_preview": _extract_csharp_preview(cs_text),
+    }
+
+
 def safe_deflate_decompress(comp_data: bytes, max_bytes: int = MAX_UNPACKED_RAM_BYTES) -> bytes:
     dobj = zlib.decompressobj(-15)
     out = dobj.decompress(comp_data, max_bytes + 1)
@@ -170,7 +466,51 @@ def shannon_entropy(data: bytes) -> float:
     return round(ent, 3)
 
 
+def _dpapi_unprotect_bytes(blob: bytes) -> bytes:
+    if os.name != "nt" or not blob:
+        raise RuntimeError("DPAPI расшифровка поддерживается только на Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class _DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+    in_buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+    in_blob = _DATA_BLOB(len(blob), in_buf)
+    out_blob = _DATA_BLOB()
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    if not crypt32.CryptUnprotectData(
+        ctypes.byref(in_blob), None, None, None, None, 0x01, ctypes.byref(out_blob)
+    ):
+        raise RuntimeError("Не удалось расшифровать DPAPI-ключ карантина")
+    try:
+        return bytes(ctypes.string_at(out_blob.pbData, out_blob.cbData))
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
 def decrypt_quarantine_arq2_in_memory(quar_bytes: bytes) -> bytes:
+    if len(quar_bytes) >= 8 and quar_bytes[:4] == b"ARQ3":
+        blob_len = struct.unpack_from("<I", quar_bytes, 4)[0]
+        if blob_len <= 0 or blob_len > 65536 or 8 + blob_len > len(quar_bytes):
+            raise ValueError("Повреждён заголовок контейнера карантина ARQ3")
+        key = _dpapi_unprotect_bytes(quar_bytes[8 : 8 + blob_len])
+        if len(key) != 32:
+            raise ValueError("Некорректная длина ключа карантина ARQ3")
+        cipher = bytearray(quar_bytes[8 + blob_len :])
+        offset = 0
+        counter = 0
+        n = len(cipher)
+        while offset < n:
+            ks = hashlib.sha256(key + struct.pack("<Q", counter)).digest()
+            chunk = min(32, n - offset)
+            for i in range(chunk):
+                cipher[offset + i] ^= ks[i]
+            offset += chunk
+            counter += 1
+        return bytes(cipher)
+
     if len(quar_bytes) >= 36 and quar_bytes[:4] == b"ARQ2":
         key = quar_bytes[4:36]
         cipher = bytearray(quar_bytes[36:])
@@ -964,16 +1304,39 @@ def run_die_static(filepath: Path) -> list[str]:
         return []
 
 
-def run_yara_static(data: bytes, rules_dir: Path) -> list[dict[str, str]]:
-    rule_files: dict[str, str] = {}
-    if rules_dir.exists():
-        for p in sorted(rules_dir.glob("*.yar")):
-            rule_files[p.stem] = str(p)
+_YARA_COMPILE_CACHE: dict[tuple[str, tuple[tuple[str, int], ...]], list[tuple[str, Any]]] = {}
 
-    hits: list[dict[str, str]] = []
-    for ns, rpath in rule_files.items():
+
+def _get_compiled_yara_rules(rules_dir: Path) -> list[tuple[str, Any]]:
+    if not rules_dir.exists():
+        return []
+    yar_paths = sorted(rules_dir.glob("*.yar"))
+    sig = tuple((p.name, p.stat().st_mtime_ns) for p in yar_paths if p.is_file())
+    cache_key = (str(rules_dir.resolve()), sig)
+    cached = _YARA_COMPILE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    compiled_list: list[tuple[str, Any]] = []
+    for p in yar_paths:
         try:
-            compiled = yara.compile(filepath=rpath)
+            src_txt = p.read_text(encoding="utf-8", errors="ignore")
+            if not src_txt.strip():
+                continue
+            compiled_list.append((p.stem, yara.compile(source=src_txt)))
+        except Exception:
+            continue
+
+    if len(_YARA_COMPILE_CACHE) > 4:
+        _YARA_COMPILE_CACHE.clear()
+    _YARA_COMPILE_CACHE[cache_key] = compiled_list
+    return compiled_list
+
+
+def run_yara_static(data: bytes, rules_dir: Path) -> list[dict[str, str]]:
+    hits: list[dict[str, str]] = []
+    for ns, compiled in _get_compiled_yara_rules(rules_dir):
+        try:
             for m in compiled.match(data=data):
                 fam = m.meta.get("threat_name") or m.meta.get("malware_family") or m.rule
                 hits.append({"namespace": ns, "rule": m.rule, "family": str(fam)})
@@ -1100,6 +1463,35 @@ def extract_native_r77_rootkit_static(raw_bytes: bytes) -> dict[str, Any] | None
                 "module_type": "Usermode API-Hooking AppInit_DLLs Rootkit (.0Dev)",
                 "hooked_apis": ["NtQuerySystemInformation", "ZwQueryDirectoryFile"],
             }
+        has_gomo_ipc = (
+            b"G\x00l\x00o\x00b\x00a\x00l\x00\\\x00G\x00o\x00m\x00o\x00R\x00a\x00t\x00_\x00U" in raw_bytes
+            or b"L\x00o\x00c\x00a\x00l\x00\\\x00G\x00o\x00m\x00o\x00R\x00a\x00t\x00_\x00U" in raw_bytes
+            or b"JunkKit.dll" in raw_bytes
+        )
+        if has_gomo_ipc and (b"NtQuerySystemInf" in raw_bytes or b"NtQueryDirectory" in raw_bytes):
+            return {
+                "rat_family": "GomoRAT / LiberiumRecode Rootkit (RecodeKit/JunkKit)",
+                "module_type": "Native Usermode API-Hooking Rootkit",
+                "ipc_section": "Global\\GomoRat_U / Local\\GomoRat_UM",
+                "hooked_apis": [
+                    "NtQuerySystemInformation",
+                    "NtQueryDirectoryFile",
+                    "NtEnumerateValueKey",
+                    "GetExtendedTcpTable",
+                ],
+            }
+        if (
+            len(raw_bytes) < 1024 * 1024
+            and b"\\\\.\\PhysicalDrive0" in raw_bytes
+            and b"WriteFile" in raw_bytes
+            and (b"RtlAdjustPrivilege" in raw_bytes or b"ExitWindowsEx" in raw_bytes)
+        ):
+            return {
+                "rat_family": "Winlocker / MBR Overwriter (PhysicalDrive0)",
+                "lock_mechanisms": ["Direct LBA 0 PhysicalDrive0 Overwrite", "ExitWindowsEx Reboot"],
+                "unlock_passwords": [],
+                "unlock_hashes": [],
+            }
     return None
 
 
@@ -1225,14 +1617,28 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
         "OpenRatInst": "OpenRAT Client",
         "BatRat_SecKey_": "Bat sRAT C2 Auth",
         "WinHostService_": "Bat sRAT Mutex",
+        "PayloadSource.zip": "PureRAT / PCLoader Stage-2 Resource",
+        "stadrmoOn1": "PureRAT v4.0 Mutex",
+        "GomoRat_ExplorerReset": "GomoRAT v2.0 / LiberiumRecode Client",
+        "GomoRat_UM2": "GomoRAT v2.0 Usermode Rootkit IPC",
+        "Software\\pedik": "GomoRAT / LiberiumRecode Persistence Marker",
+        "[GHI] Processing command": "GomoRAT Hidden Installers Plugin",
+        "Error Clipboard: ": "GomoRAT / Liberium Crypto Clipper",
+        "UX-Cryptor": "GomoRAT UX-Cryptor Stub",
     }
     for us_str in user_strings:
         for needle, desc in markers.items():
             if needle.lower() in us_str.lower() and desc not in info["rat_indicators"]:
                 info["rat_indicators"].append(desc)
 
-    if b"Stealer.Salsa" in raw_pe and "Bat sRAT / Stealer.Salsa" not in info["rat_indicators"]:
-        info["rat_indicators"].append("Bat sRAT / Stealer.Salsa")
+    for raw_tag, raw_desc in (
+        (b"Client.Helper.JunkKit", "GomoRAT v2.0 / LiberiumRecode Client"),
+        (b"Client.Helper.AsmiAndETW", "GomoRAT / LiberiumRecode AMSI+ETW Bypass"),
+        (b"J0in3r.BitmapDecoder", "GomoRAT Dropper / Joiner"),
+        (b"Stealer.Salsa", "Bat sRAT / Stealer.Salsa"),
+    ):
+        if raw_tag in raw_pe and raw_desc not in info["rat_indicators"]:
+            info["rat_indicators"].append(raw_desc)
 
     if (
         "AmsiScanBuffer" in user_strings
@@ -1253,12 +1659,23 @@ def analyze_dotnet_bytes_static(raw_pe: bytes) -> dict[str, Any]:
         cfg = try_extract_openrat_config(dn, user_strings_with_off, raw_pe)
     if not cfg:
         cfg = try_extract_bat_srat_config(dn, user_strings, raw_pe)
+    if not cfg:
+        cfg = try_extract_purerat_protobuf_config(user_strings, raw_pe)
+    if not cfg:
+        cfg = try_extract_gomorat_config(raw_pe, user_strings)
+    is_rat_assembly = bool(info["rat_indicators"]) or any(
+        k in raw_pe for k in (b"Client.Helper.", b"Plugin.Plugin", b"AsmiAndETW", b"SecrityHidden")
+    ) or any(s in ("Defender+", "FireWall+", "Pong", "Invoke") for s in user_strings)
+    if not cfg and not is_rat_assembly:
+        cfg = try_extract_winlocker_unlock_info(raw_pe, dn=dn, user_strings_with_off=user_strings_with_off)
     if cfg:
         info["extracted_config"] = cfg
 
     stage2 = try_unpack_openrat_aes_gzip_loader(user_strings)
     if not stage2:
         stage2 = try_unpack_vanish_fib_gzip_loader(dn, raw_pe)
+    if not stage2:
+        stage2 = try_unpack_purerat_pcloader(dn, raw_pe, user_strings)
     if stage2:
         info["_unpacked_stage2_bytes"] = stage2
 
@@ -1612,6 +2029,501 @@ def try_extract_bat_srat_config(dn: dnfile.dnPE, user_strings: list[str], raw_pe
     return cfg
 
 
+def _read_pb_varint(buf: bytes, pos: int) -> tuple[int, int] | None:
+    val = 0
+    shift = 0
+    while pos < len(buf) and shift <= 63:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    return None
+
+
+def _decode_pb_fields(buf: bytes) -> list[tuple[int, int, Any]]:
+    fields: list[tuple[int, int, Any]] = []
+    pos = 0
+    while pos < len(buf):
+        tag_res = _read_pb_varint(buf, pos)
+        if not tag_res:
+            return []
+        tag, pos = tag_res
+        fnum, wire = tag >> 3, tag & 7
+        if fnum == 0:
+            return []
+        if wire == 0:
+            val_res = _read_pb_varint(buf, pos)
+            if not val_res:
+                return []
+            v, pos = val_res
+            fields.append((fnum, wire, v))
+        elif wire == 1:
+            if pos + 8 > len(buf):
+                return []
+            fields.append((fnum, wire, buf[pos : pos + 8]))
+            pos += 8
+        elif wire == 2:
+            len_res = _read_pb_varint(buf, pos)
+            if not len_res:
+                return []
+            ln, pos = len_res
+            if ln > len(buf) - pos:
+                return []
+            fields.append((fnum, wire, buf[pos : pos + ln]))
+            pos += ln
+        elif wire == 5:
+            if pos + 4 > len(buf):
+                return []
+            fields.append((fnum, wire, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            return []
+    return fields
+
+
+def _try_gunzip_purerat_pb(pb_raw: bytes) -> list[tuple[int, int, Any]] | None:
+    if len(pb_raw) >= 6 and pb_raw[:2] == b"\x1f\x8b":
+        pb_raw = _bounded_gunzip_or_raw(pb_raw, 512 * 1024)
+    elif len(pb_raw) >= 10 and pb_raw[4:6] == b"\x1f\x8b":
+        pb_raw = _bounded_gunzip_or_raw(pb_raw[4:], 512 * 1024)
+    if not pb_raw or len(pb_raw) > 256 * 1024:
+        return None
+    fields = _decode_pb_fields(pb_raw)
+    return fields if fields else None
+
+
+def try_extract_purerat_protobuf_config(user_strings: list[str], raw_pe: bytes) -> dict[str, Any] | None:
+    """Decode PureRAT v4.0 GClass3 Protobuf+GZip config or detect PCLoader stub markers in RAM."""
+    b64_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+    hosts: list[str] = []
+    ports: list[int] = []
+    cert_b64 = ""
+    mutex = ""
+    tag = ""
+    extra_strings: list[str] = []
+
+    for s in user_strings:
+        if len(s) < 16 or len(s) > 16384 or not (set(s) <= b64_chars):
+            continue
+        pad = (-len(s)) % 4
+        try:
+            blob = base64.b64decode(s + ("=" * pad), validate=True)
+        except Exception:
+            continue
+        fields = _try_gunzip_purerat_pb(blob)
+        if not fields:
+            continue
+
+        cand_hosts: list[str] = []
+        cand_ports: list[int] = []
+        cand_cert = ""
+        cand_mutex = ""
+        cand_tag = ""
+        cand_extra: list[str] = []
+
+        for fnum, wire, val in fields:
+            if fnum == 1 and wire == 2:
+                h = val.decode("utf-8", errors="ignore").strip()
+                if h and len(h) <= 128 and all(32 <= ord(c) < 127 for c in h):
+                    cand_hosts.append(h)
+            elif fnum == 2 and wire == 0:
+                if 1 <= int(val) <= 65535:
+                    cand_ports.append(int(val))
+            elif fnum == 2 and wire == 2:
+                ppos = 0
+                while ppos < len(val):
+                    pr = _read_pb_varint(val, ppos)
+                    if not pr:
+                        break
+                    pv, ppos = pr
+                    if 1 <= pv <= 65535:
+                        cand_ports.append(pv)
+            elif fnum == 3 and wire == 2:
+                cand_cert = val.decode("ascii", errors="ignore").strip()
+            elif fnum in (4, 7) and wire == 2:
+                txt = val.decode("utf-8", errors="ignore").strip()
+                if txt and all(32 <= ord(c) < 127 for c in txt):
+                    if fnum == 4 and not cand_tag:
+                        cand_tag = txt
+                    else:
+                        cand_extra.append(txt)
+            elif fnum == 9 and wire == 2:
+                cand_mutex = val.decode("utf-8", errors="ignore").strip()
+
+        has_pure_cert = False
+        if cand_cert:
+            try:
+                der = base64.b64decode(cand_cert, validate=False)
+                if b"PureRAT" in der or b"PureHVNC" in der or cand_cert.startswith("MII"):
+                    has_pure_cert = True
+            except Exception:
+                pass
+
+        if cand_hosts and (cand_ports or has_pure_cert or cand_mutex):
+            hosts, ports, cert_b64, mutex, tag, extra_strings = (
+                cand_hosts,
+                cand_ports,
+                cand_cert,
+                cand_mutex,
+                cand_tag,
+                cand_extra,
+            )
+            break
+
+    if hosts:
+        endpoints = []
+        if len(ports) == 1:
+            endpoints = [f"{h}:{ports[0]}" for h in hosts]
+        elif len(ports) > 1 and len(ports) == len(hosts):
+            endpoints = [f"{h}:{p}" for h, p in zip(hosts, ports)]
+        elif ports:
+            endpoints = [f"{hosts[0]}:{p}" for p in ports] + hosts[1:]
+        else:
+            endpoints = hosts
+
+        cfg: dict[str, Any] = {
+            "rat_family": "PureRAT v4.0 (GClass3 Protobuf)",
+            "c2_endpoints": list(dict.fromkeys(endpoints)),
+        }
+        if mutex:
+            cfg["mutex"] = mutex
+        if tag:
+            cfg["group_tag"] = tag
+        if cert_b64:
+            try:
+                der = base64.b64decode(cert_b64, validate=False)
+                cfg["x509_sha256"] = hashlib.sha256(der).hexdigest()
+                if b"PureRAT Agent" in der:
+                    cfg["x509_cn"] = "PureRAT Agent"
+            except Exception:
+                pass
+        if extra_strings:
+            cfg["notes"] = ", ".join(extra_strings[:4])
+        return cfg
+
+    if any("PayloadSource.zip" in s for s in user_strings) and (
+        any("__KEY_B64__" in s or "__IV_B64__" in s for s in user_strings) or b"TripleDES" in raw_pe
+    ):
+        return {
+            "rat_family": "PureRAT v4.0 / PCLoader",
+            "loader": "TripleDES-CBC + GZip (PayloadSource.zip)",
+            "notes": "PCLoader stub / template detected",
+        }
+    return None
+
+
+def try_extract_gomorat_config(raw_pe: bytes, user_strings: list[str]) -> dict[str, Any] | None:
+    """Extract GomoRAT v2.0 / LiberiumRecode client metadata and static endpoints."""
+    is_gomo = (
+        b"Client.Helper.JunkKit" in raw_pe
+        or b"Client.Helper.AsmiAndETW" in raw_pe
+        or any("GomoRat_UM2" in s or "GomoRat_ExplorerReset" in s or "Software\\pedik" in s for s in user_strings)
+    )
+    if not is_gomo:
+        return None
+    hosts: list[str] = []
+    for s in user_strings:
+        if re.match(r"^(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?$", s) and not s.startswith(("127.", "0.", "192.168.")):
+            hosts.append(s)
+        elif re.match(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,15}(?::\d{2,5})?$", s) and not any(
+            x in s.lower() for x in ("microsoft", "windows", "ipinfo.io", "pastebin", ".dll", ".exe", "system.")
+        ):
+            hosts.append(s)
+    is_template = any(s in ("%Hosts%", "%Ports%", "%Mutex%") for s in user_strings)
+    return {
+        "rat_family": "GomoRAT v2.0 / LiberiumRecode",
+        "c2_endpoints": list(dict.fromkeys(hosts)),
+        "ipc_markers": [s for s in user_strings if "GomoRat_" in s][:6],
+        "registry_marker": "Software\\pedik" if any("Software\\pedik" in s for s in user_strings) else "",
+        "builder_stub_template": is_template,
+    }
+
+
+def try_extract_uxcore_overlay(raw_bytes: bytes) -> dict[str, str] | None:
+    """Decrypt AES-256-CBC UXCFG001 / UXIMG001 / UXWAV001 overlay (UxLocker / Zelya / CatLocker)."""
+    end = len(raw_bytes)
+    cfg_blob = None
+    has_img = False
+    has_wav = False
+    while end >= 12:
+        magic = raw_bytes[end - 8 : end]
+        if magic in (b"UXWAV001", b"UXIMG001", b"UXCFG001"):
+            blen = struct.unpack_from("<I", raw_bytes, end - 12)[0]
+            if blen == 0 or end - 12 - blen < 0:
+                break
+            blob = raw_bytes[end - 12 - blen : end - 12]
+            if magic == b"UXWAV001":
+                has_wav = True
+            elif magic == b"UXIMG001":
+                has_img = True
+            elif magic == b"UXCFG001":
+                cfg_blob = blob
+            end = end - 12 - blen
+        else:
+            break
+    if not cfg_blob or len(cfg_blob) < 32:
+        return None
+    try:
+        from Crypto.Cipher import AES
+        from Crypto.Util.Padding import unpad
+
+        key = hashlib.sha256(b"ux-cfg-v1|ojb-2026|desk").digest()
+        pt = unpad(AES.new(key, AES.MODE_CBC, cfg_blob[:16]).decrypt(cfg_blob[16:]), 16).decode(
+            "utf-8", errors="replace"
+        )
+        parsed: dict[str, str] = {}
+        for line in pt.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            parsed[k.strip()] = v.replace("\\r", "\r").replace("\\n", "\n").replace("\\\\", "\\")
+        if parsed:
+            if has_img:
+                parsed["_has_img"] = "1"
+            if has_wav:
+                parsed["_has_wav"] = "1"
+            return parsed
+    except Exception:
+        return None
+    return None
+
+
+def try_extract_winlocker_unlock_info(
+    raw_bytes: bytes,
+    dn: Any = None,
+    user_strings_with_off: list[tuple[int, str]] | None = None,
+) -> dict[str, Any] | None:
+    """Detect Winlocker behavioral markers and extract unlock PINs/passwords or validation hashes in RAM."""
+    text_u8 = raw_bytes.decode("utf-8", errors="ignore")
+    u16_chunks = [m.group().decode("utf-16le", errors="ignore") for m in re.finditer(rb"(?:[\x20-\x7e]\x00){4,}", raw_bytes)]
+    us_list = [s for _, s in (user_strings_with_off or [])]
+    corpus = "\n".join([text_u8] + u16_chunks + us_list)
+    corp_low = corpus.lower()
+
+    ux_cfg = try_extract_uxcore_overlay(raw_bytes)
+    mechanisms: list[str] = []
+    if ux_cfg:
+        mechanisms.append("UxCore Encrypted Overlay (UXCFG001)")
+    if "blockinput" in corp_low:
+        mechanisms.append("BlockInput")
+    if "wh_keyboard_ll" in corp_low or "setwindowshookex" in corp_low:
+        mechanisms.append("Keyboard/Mouse LL Hook")
+    if "shell_traywnd" in corp_low:
+        mechanisms.append("Hide Taskbar (Shell_TrayWnd)")
+    if "disabletaskmgr" in corp_low:
+        mechanisms.append("DisableTaskMgr")
+    if "disableregistrytools" in corp_low:
+        mechanisms.append("DisableRegistryTools")
+    if "disablecmd" in corp_low:
+        mechanisms.append("DisableCMD")
+    if "winlogon" in corp_low:
+        mechanisms.append("Winlogon Shell/Userinit")
+    if "rtlsetprocessiscritical" in corp_low or "breakontermination" in corp_low:
+        mechanisms.append("Critical Process BSOD Protection")
+    if "catcryptmutex" in corp_low or "catrestorer" in corp_low:
+        mechanisms.append("CatLocker Mutex/File-Encryptor (.pdr XOR)")
+    if "service uxcryptor started" in corp_low or "m0ret1me-cryptor" in corp_low or "biboran-cryptor" in corp_low:
+        mechanisms.append("UXCryptor / BIBORAN-Cryptor Fake Boot")
+
+    has_lock_ui = any(
+        k in corp_low
+        for k in (
+            "windows blocked",
+            "* windows blocked!",
+            "windows is locked",
+            "your pc is locked",
+            "memory section at address 0x0424",
+            "enter password",
+            "unlock code",
+            "button_unlock",
+            "разблокировка не удалась",
+            "windows заблокирован",
+            "система заблокирована",
+            "введите пароль",
+            "введите код разблокировки",
+        )
+    )
+    has_input_or_ui = any(
+        m in mechanisms
+        for m in (
+            "BlockInput",
+            "Keyboard/Mouse LL Hook",
+            "Hide Taskbar (Shell_TrayWnd)",
+            "UxCore Encrypted Overlay (UXCFG001)",
+            "UXCryptor / BIBORAN-Cryptor Fake Boot",
+            "CatLocker Mutex/File-Encryptor (.pdr XOR)",
+        )
+    )
+    has_policy_or_crit = any(
+        m in mechanisms
+        for m in ("DisableTaskMgr", "DisableRegistryTools", "DisableCMD", "Winlogon Shell/Userinit", "Critical Process BSOD Protection")
+    )
+    if not (ux_cfg or (has_input_or_ui and has_policy_or_crit) or (has_lock_ui and (has_policy_or_crit or has_input_or_ui))):
+        return None
+
+    passwords: list[str] = []
+    hashes: list[str] = []
+    ignore_lits = {
+        "", "ok", "yes", "no", "error", "warning", "unlock", "unlocking", "locked", "pin", "pass", "password",
+        "admin", "explorer.exe", "taskmgr.exe", "cmd.exe", "regedit.exe", "segoe ui", "arial", "times new roman",
+        "microsoft sans serif", "true", "false", "null", "0", "submit", "backspace", "runas", "hdn", "%password%",
+    }
+
+    if dn is not None and user_strings_with_off and has_lock_ui:
+        try:
+            us_map = {off: s for off, s in user_strings_with_off}
+            eq_tokens: set[int] = set()
+            if getattr(dn.net, "mdtables", None) and getattr(dn.net.mdtables, "MemberRef", None):
+                for idx_mr, row in enumerate(dn.net.mdtables.MemberRef, 1):
+                    nm = str(getattr(row, "Name", "") or "")
+                    if nm in ("op_Equality", "Equals", "op_Inequality"):
+                        eq_tokens.add(0x0A000000 | idx_mr)
+            if eq_tokens:
+                for _, _, code in _iter_dotnet_methods_il(dn, raw_bytes):
+                    for m in re.finditer(rb"\x72(.{3})\x70", code, re.DOTALL):
+                        us_off = int.from_bytes(m.group(1), "little")
+                        tail = code[m.end() : m.end() + 28]
+                        for cm in re.finditer(rb"\x28(.{4})", tail, re.DOTALL):
+                            tok = struct.unpack_from("<I", cm.group(1), 0)[0]
+                            if tok in eq_tokens:
+                                cand = us_map.get(us_off, "").strip()
+                                c_low = cand.lower()
+                                if (
+                                    3 <= len(cand) <= 24
+                                    and c_low not in ignore_lits
+                                    and "\\" not in cand
+                                    and "/" not in cand
+                                    and not c_low.endswith((".dll", ".exe", ".txt", ".ico"))
+                                    and not c_low.startswith(("system.", "microsoft.", "winlocker."))
+                                    and " " not in cand
+                                ):
+                                    if cand not in passwords:
+                                        passwords.append(cand)
+        except Exception:
+            pass
+
+    for rx in (
+        r"(?i)\b(?:unlock[_\s-]*code|unlock[_\s-]*key|pass(?:word)?|pin|secret[_\s-]*key|пароль|код(?:\s*разблокировки)?)\s*[:=]\s*[\"']?([A-Za-z0-9!@#$%^&*._-]{3,28})[\"']?",
+        r"(?i)(?:==|equals\()\s*[\"']([A-Za-z0-9!@#$%^&*._-]{3,28})[\"']",
+    ):
+        for m in re.finditer(rx, corpus):
+            cand = m.group(1).strip()
+            c_low = cand.lower()
+            if (
+                c_low not in ignore_lits
+                and "\\" not in cand
+                and "/" not in cand
+                and not c_low.endswith((".dll", ".exe"))
+                and cand not in passwords
+            ):
+                passwords.append(cand)
+
+    if any(k in corp_low for k in ("sha256", "md5", "computehash")):
+        for hm in re.finditer(r"\b([0-9a-fA-F]{64}|[0-9a-fA-F]{32})\b", corpus):
+            hv = hm.group(1).lower()
+            if hv not in hashes and len(set(hv)) > 4:
+                hashes.append(hv)
+
+    out_cfg: dict[str, Any] = {
+        "rat_family": "Winlocker (блокировщик экрана)",
+        "lock_mechanisms": mechanisms,
+        "unlock_passwords": passwords[:8],
+        "unlock_hashes": hashes[:4],
+    }
+    if ux_cfg:
+        is_cat = "catcryptmutex" in corp_low or "catrestorer" in corp_low or ".pdr" in corp_low
+        out_cfg["rat_family"] = "Winlocker: CatLocker (UXCFG001)" if is_cat else "Winlocker: UxLocker / Zelya (UXCFG001)"
+        exc_key = ux_cfg.get("exception_key", "").strip()
+        if exc_key and exc_key not in out_cfg["unlock_passwords"]:
+            out_cfg["unlock_passwords"].insert(0, exc_key)
+        contact = ux_cfg.get("contact", "").strip()
+        if contact:
+            out_cfg["attacker_contact"] = f"{contact} {ux_cfg.get('contact_kind', '')}".strip()
+        if ux_cfg.get("emergency_hotkey"):
+            out_cfg["emergency_hotkey"] = ux_cfg["emergency_hotkey"]
+        if ux_cfg.get("copy_name"):
+            out_cfg["drop_target"] = f"{ux_cfg.get('copy_dir', '')}\\{ux_cfg.get('copy_name', '')}".strip("\\")
+        if ux_cfg.get("timer_action"):
+            out_cfg["timer_action"] = f"{ux_cfg.get('timer_action')} ({ux_cfg.get('timer_min', '?')}m)"
+        if is_cat:
+            out_cfg["file_encryption_scheme"] = "XOR-4 repeating key {0x13, 0x37, 0xDE, 0xAD}, ext=.pdr"
+    elif "service uxcryptor started" in corp_low or "m0ret1me-cryptor" in corp_low or "biboran-cryptor" in corp_low:
+        out_cfg["rat_family"] = "Winlocker: UxCryptor / BIBORAN-Cryptor"
+        for tg in re.findall(r"@[A-Za-z0-9_]{4,32}", corpus):
+            if tg not in ("@echo",):
+                out_cfg["attacker_contact"] = tg
+                break
+    return out_cfg
+
+
+def try_unpack_purerat_pcloader(dn: dnfile.dnPE, raw_pe: bytes, user_strings: list[str]) -> bytes | None:
+    """Unpack PureRAT PCLoader PayloadSource.zip (TripleDES-CBC + 4B size + GZip) cleanly in RAM."""
+    if not dn.net or not dn.net.struct or not dn.net.mdtables or not dn.net.mdtables.ManifestResource:
+        return None
+    r_rva = getattr(dn.net.struct, "ResourcesRva", 0)
+    if not r_rva:
+        return None
+
+    b64_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+    keys_24: list[bytes] = []
+    ivs_8: list[bytes] = []
+    for s in user_strings:
+        if len(s) not in (12, 32) or not (set(s) <= b64_chars):
+            continue
+        try:
+            raw = base64.b64decode(s, validate=True)
+            if len(raw) == 24 and raw not in keys_24:
+                keys_24.append(raw)
+            elif len(raw) == 8 and raw not in ivs_8:
+                ivs_8.append(raw)
+        except Exception:
+            continue
+
+    if not keys_24 or not ivs_8:
+        return None
+
+    rsrc_blobs: list[bytes] = []
+    base_off = dn.get_offset_from_rva(r_rva)
+    for rsrc in dn.net.mdtables.ManifestResource:
+        try:
+            f_off = base_off + int(rsrc.Offset)
+            if f_off < 0 or f_off + 4 > len(raw_pe):
+                continue
+            sz = struct.unpack_from("<I", raw_pe, f_off)[0]
+            if 64 <= sz <= MAX_UNPACKED_RAM_BYTES and (sz % 8) == 0 and f_off + 4 + sz <= len(raw_pe):
+                rname = str(getattr(rsrc, "Name", "") or "")
+                blob = raw_pe[f_off + 4 : f_off + 4 + sz]
+                if "payloadsource" in rname.lower():
+                    rsrc_blobs.insert(0, blob)
+                else:
+                    rsrc_blobs.append(blob)
+        except Exception:
+            continue
+
+    for blob in rsrc_blobs:
+        for k24 in keys_24[:8]:
+            for iv8 in ivs_8[:8]:
+                try:
+                    pt = DES3.new(k24, DES3.MODE_CBC, iv8).decrypt(blob)
+                except ValueError:
+                    continue
+                except Exception:
+                    continue
+                pad_len = pt[-1]
+                if 1 <= pad_len <= 8 and pt.endswith(bytes([pad_len]) * pad_len):
+                    pt = pt[:-pad_len]
+                gz = pt[4:] if len(pt) > 6 and pt[4:6] == b"\x1f\x8b" else pt
+                if gz[:2] != b"\x1f\x8b":
+                    continue
+                unpacked = _bounded_gunzip_or_raw(gz, MAX_UNPACKED_RAM_BYTES)
+                if len(unpacked) >= 512 and unpacked[:2] == b"MZ":
+                    return unpacked
+    return None
+
+
 def extract_script_and_lnk_stager_static(raw_bytes: bytes, rules_dir: Path) -> dict[str, Any] | None:
     if len(raw_bytes) >= 64 and raw_bytes[:2] == b"MZ":
         return None
@@ -1725,6 +2637,7 @@ def inspect_bytes_static(
     rules_dir: Path,
     die_detects: list[str] | None = None,
     _depth: int = 0,
+    use_ilspy: bool = True,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "file": virtual_name,
@@ -1733,6 +2646,7 @@ def inspect_bytes_static(
         "rat_risk_score": 0,
         "analyzed_object": virtual_name,
         "file_size": full_size,
+        "ilspy_used": False,
     }
     if not core_bytes:
         return result
@@ -1807,6 +2721,8 @@ def inspect_bytes_static(
                 extracted_native_cfg = extract_webrat_v2_go_config(pe, core_bytes)
             if not extracted_native_cfg:
                 extracted_native_cfg = try_decrypt_remcos_rc4(pe)
+            if not extracted_native_cfg:
+                extracted_native_cfg = try_extract_winlocker_unlock_info(core_bytes)
             pe.close()
         except Exception:
             pass
@@ -1827,6 +2743,7 @@ def inspect_bytes_static(
                 rules_dir,
                 None,
                 _depth=_depth + 1,
+                use_ilspy=use_ilspy,
             )
             seen_yara = {(h.get("namespace"), h.get("rule")) for h in yara_hits}
             for h in st2.get("rat_yara_hits", []):
@@ -1852,6 +2769,9 @@ def inspect_bytes_static(
                     dn_res["suspicious_pinvokes"].append(pinv)
             if st2_dn.get("extracted_config"):
                 dn_res["extracted_config"] = st2_dn["extracted_config"]
+            if st2_dn.get("ilspy") and not dn_res.get("ilspy"):
+                dn_res["ilspy"] = st2_dn["ilspy"]
+                result["ilspy_used"] = bool(st2.get("ilspy_used"))
             result["unpacked_stage2"] = {
                 "analyzed_object": st2.get("analyzed_object"),
                 "file_size": st2.get("file_size"),
@@ -1861,6 +2781,44 @@ def inspect_bytes_static(
                 "verdict": st2.get("verdict"),
                 "rat_risk_score": st2.get("rat_risk_score"),
             }
+
+        if use_ilspy and dn_res.get("is_dotnet") and not dn_res.get("ilspy"):
+            ilspy_res = decompile_dotnet_with_ilspy(core_bytes)
+            if ilspy_res:
+                result["ilspy_used"] = True
+                dn_res["ilspy"] = ilspy_res
+                if ilspy_res.get("telegram_tokens"):
+                    result["telegram_rat_c2_tokens"] = sorted(
+                        set(result["telegram_rat_c2_tokens"]) | set(ilspy_res["telegram_tokens"])
+                    )
+                if ilspy_res.get("discord_webhooks"):
+                    result["discord_rat_c2_webhooks"] = sorted(
+                        set(result["discord_rat_c2_webhooks"]) | set(ilspy_res["discord_webhooks"])
+                    )
+                inds = ilspy_res.get("indicators") or []
+                unlocks = ilspy_res.get("unlock_literals") or []
+                urls = ilspy_res.get("urls") or []
+                has_locker_combo = bool(unlocks) and any(
+                    tag in inds for tag in ("Hook / Keylogger / BlockInput", "Critical Process (BSOD)", "Persistence / Winlogon Registry")
+                )
+                if has_locker_combo and not dn_res.get("extracted_config"):
+                    dn_res["extracted_config"] = {
+                        "rat_family": "Winlocker (.NET ILSpy)",
+                        "unlock_passwords": unlocks,
+                        "lock_mechanisms": inds,
+                        "c2_endpoints": urls[:6],
+                    }
+                elif isinstance(dn_res.get("extracted_config"), dict):
+                    cfg_e = dn_res["extracted_config"]
+                    fam_low = str(cfg_e.get("rat_family") or "").lower()
+                    is_locker_fam = any(t in fam_low for t in ("winlocker", "locker", "mbr", "ransom", "uxcryptor"))
+                    if urls and not cfg_e.get("c2_endpoints"):
+                        cfg_e["c2_endpoints"] = urls[:8]
+                    if is_locker_fam and unlocks and not cfg_e.get("unlock_passwords"):
+                        cfg_e["unlock_passwords"] = unlocks
+                    if inds and not cfg_e.get("lock_mechanisms"):
+                        cfg_e["lock_mechanisms"] = inds
+
         result["rat_analysis"] = dn_res
     elif extracted_native_cfg:
         result["rat_analysis"] = {"is_dotnet": False, "extracted_config": extracted_native_cfg}
@@ -1885,28 +2843,50 @@ def inspect_bytes_static(
         score += 50
 
     result["rat_risk_score"] = min(100, score)
-    if score >= 70:
+    ext_fam = str((rat_info.get("extracted_config") or {}).get("rat_family") or "")
+    has_rat_yara = any(
+        any(tag in h.get("rule", "").lower() for tag in ("rat_", "rootkit", "gomorat", "liberium"))
+        for h in yara_hits
+    )
+    is_winlocker = (
+        not has_rat_yara
+        and ("winlocker" in ext_fam.lower() or any("winlocker" in h.get("rule", "").lower() for h in yara_hits) or any("mbr_locker" in h.get("rule", "").lower() for h in yara_hits))
+    )
+    if is_winlocker and score >= 70:
+        result["verdict"] = "CONFIRMED_WINLOCKER"
+    elif score >= 70:
         result["verdict"] = "CONFIRMED_RAT"
     elif score >= 40:
         result["verdict"] = "SUSPICIOUS_RAT_STAGER"
 
+    if not is_winlocker:
+        ext_cfg = (result.get("rat_analysis") or {}).get("extracted_config")
+        if isinstance(ext_cfg, dict):
+            ext_cfg.pop("unlock_passwords", None)
+            ext_cfg.pop("unlock_hashes", None)
+
     return result
 
 
-def inspect_file_static(filepath: Path, rules_dir: Path, zip_pw: str = "infected") -> dict[str, Any]:
+def inspect_file_static(
+    filepath: Path,
+    rules_dir: Path,
+    zip_pw: str = "infected",
+    use_ilspy: bool = True,
+) -> dict[str, Any]:
     if not filepath.exists() or not filepath.is_file():
         return {"file": str(filepath), "exists": False, "verdict": "CLEAN", "rat_risk_score": 0}
 
     passwords = [zip_pw.encode("utf-8"), b"infected", b"111", b"malware"]
     core_bytes, virtual_name, full_size = load_target_bytes_in_memory(filepath, passwords)
     die_list = run_die_static(filepath)
-    out = inspect_bytes_static(core_bytes, virtual_name, full_size, rules_dir, die_list)
+    out = inspect_bytes_static(core_bytes, virtual_name, full_size, rules_dir, die_list, use_ilspy=use_ilspy)
     out["file"] = str(filepath)
     return out
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="AntiRAT v1.1 Static Deep Inspector")
+    parser = argparse.ArgumentParser(description="AntiRAT v1.2 Static Deep Inspector")
     parser.add_argument("target", nargs="?", type=Path)
     parser.add_argument(
         "--rules-dir",
@@ -1915,6 +2895,8 @@ def main() -> int:
     )
     parser.add_argument("--password", default="infected")
     parser.add_argument("--setup-tools", action="store_true")
+    parser.add_argument("--setup-ilspy", action="store_true")
+    parser.add_argument("--no-ilspy", dest="use_ilspy", action="store_false", default=True)
     args = parser.parse_args()
 
     if args.setup_tools:
@@ -1922,10 +2904,21 @@ def main() -> int:
         print(json.dumps({"ok": ok, "message": msg}, ensure_ascii=False))
         return 0 if ok else 1
 
-    if not args.target:
-        parser.error("target is required unless --setup-tools is passed")
+    if args.setup_ilspy:
+        ok, msg = download_ilspy_portable()
+        print(json.dumps({"ok": ok, "message": msg}, ensure_ascii=False))
+        return 0 if ok else 1
 
-    print(json.dumps(inspect_file_static(args.target, args.rules_dir, args.password), ensure_ascii=False, indent=2))
+    if not args.target:
+        parser.error("target is required unless --setup-tools or --setup-ilspy is passed")
+
+    print(
+        json.dumps(
+            inspect_file_static(args.target, args.rules_dir, args.password, use_ilspy=args.use_ilspy),
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 

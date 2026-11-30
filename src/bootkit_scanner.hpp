@@ -14,7 +14,9 @@ struct BootBaselineStatus {
     bool esp_checked = false;
     std::string tpm_boot_digest;
     std::string esp_bootmgfw_sha256;
+    std::string esp_bootmgfw_auth_sha256;
     std::string win_bootmgfw_sha256;
+    std::vector<std::string> pcr4_bootmgfw_auth_digests;
 };
 
 class BootkitScanner {

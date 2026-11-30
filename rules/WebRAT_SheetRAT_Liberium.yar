@@ -127,3 +127,51 @@ rule Windows_Rootkit_Liberium_r77_AppInit {
     condition:
         $sec and $hk1 and ($hk2 or $hk3)
 }
+
+rule Windows_Rootkit_GomoRAT_RecodeKit_JunkKit {
+    meta:
+        threat_name = "Windows.Rootkit.GomoRAT_JunkKit"
+        date = "2026-11-29"
+        severity = 100
+    strings:
+        $m1 = "Global\\GomoRat_U" ascii wide
+        $m2 = "Local\\GomoRat_U" ascii wide
+        $m3 = "JunkKit.dll" ascii wide
+        $hk1 = "NtQuerySystemInf" ascii
+        $hk2 = "NtQueryDirectory" ascii
+        $hk3 = "NtEnumerateValue" ascii
+    condition:
+        1 of ($m*) and 1 of ($hk*)
+}
+
+rule Windows_RAT_GomoRAT_v2_LiberiumRecode {
+    meta:
+        threat_name = "Windows.RAT.GomoRAT_LiberiumRecode"
+        date = "2026-11-29"
+        severity = 100
+    strings:
+        $h1 = "Client.Helper.JunkKit" ascii
+        $h2 = "Client.Helper.AsmiAndETW" ascii
+        $h3 = "Client.Helper.SecrityHidden" ascii
+        $g1 = "GomoRat_UM2" ascii wide
+        $g2 = "GomoRat_ExplorerReset" ascii wide
+        $g3 = "Software\\pedik" ascii wide
+        $g4 = "OriginalShell" ascii wide
+        $d1 = "J0in3r.BitmapDecoder" ascii
+        $d2 = "J0in3r.Caesars" ascii
+        $u1 = "UX-Cryptor" ascii wide
+        $u2 = "MSEdgeUpdateX" ascii wide
+        $u3 = "OneDrive10293" ascii wide
+        $p1 = "[GHI] Processing command:" ascii wide
+        $p2 = "hiddeninstall" ascii wide
+        $c1 = "Error Clipboard: " ascii wide
+        $c2 = "^(bc1|[13])[a-zA-HJ-NP-Z0-9]{25,39}$" ascii wide
+        $c3 = "(?:^0x[a-fA-F0-9]{40}$)" ascii wide
+    condition:
+        2 of ($h*) or
+        1 of ($g*) or
+        ($d1 and $d2) or
+        ($u1 and ($u2 or $u3)) or
+        ($p1 and $p2) or
+        ($c1 and $c2 and $c3)
+}
