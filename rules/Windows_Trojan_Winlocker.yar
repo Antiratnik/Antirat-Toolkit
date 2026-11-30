@@ -22,7 +22,7 @@ rule Windows_Trojan_Winlocker_Behavior {
     condition:
         uint16(0) == 0x5A4D and
         (
-            (1 of ($in*) and 1 of ($pol*) and (1 of ($sh*) or $crit or 1 of ($txt*))) or
+            (1 of ($in*) and 1 of ($pol*) and ($crit or 1 of ($txt*))) or
             ($crit and 2 of ($pol*) and (1 of ($sh*) or 1 of ($txt*)))
         )
 }
