@@ -92,7 +92,8 @@ rule Windows_RAT_Liberium_Liberix_ShadowRoot {
         $ev3 = "BOOTX64.EFI" ascii wide nocase
         $ev4 = "mountvol" ascii wide nocase
     condition:
-        any of ($id*) or
+        ($id1 or $id2 or $id3) or
+        (2 of ($id*)) or
         ($cv1 and ($cv2 or $cv3)) or
         ($ev1 and $ev2 and $ev3 and $ev4)
 }

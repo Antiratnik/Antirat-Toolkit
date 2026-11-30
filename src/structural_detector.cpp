@@ -570,7 +570,8 @@ StructuralHit CheckWinlockerBehaviorMarkers(const uint8_t* data, size_t len) {
 
     int buckets = (hasInputHook ? 1 : 0) + (hasShellHide ? 1 : 0) +
                   (hasPolicySabotage ? 1 : 0) + (hasCritical ? 1 : 0) + (hasLockMsg ? 1 : 0);
-    if (buckets >= 3 && (hasInputHook || hasCritical) && (hasPolicySabotage || hasShellHide || hasCritical || hasLockMsg)) {
+    if (((hasLockMsg && buckets >= 3) || buckets >= 4) &&
+        (hasInputHook || hasCritical) && (hasPolicySabotage || hasShellHide || hasCritical || hasLockMsg)) {
         return {true, "Windows.Trojan.Winlocker",
                 "Поведенческий профиль блокировщика экрана (подавление оболочки/политик + перехват/критический статус)"};
     }

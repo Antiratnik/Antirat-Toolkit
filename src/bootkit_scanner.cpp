@@ -1273,8 +1273,13 @@ void BootkitScanner::CheckKernelDriversAndByovd(std::vector<Finding>& out) const
                 out.push_back(std::move(f));
             } else if (normLow.find(L"\\windows\\system32\\drivers\\") == std::wstring::npos &&
                        std::filesystem::exists(norm)) {
+                bool isLegitHwMonInProgFiles =
+                    (normLow.find(L"\\program files\\") != std::wstring::npos ||
+                     normLow.find(L"\\program files (x86)\\") != std::wstring::npos) &&
+                    (fname == L"openhardwaremonitorlib.sys" || fname == L"librehardwaremonitorlib.sys");
                 std::string mk;
-                if (VerifyFileTrust(norm) != TrustStatus::TRUSTED_MICROSOFT &&
+                if (!isLegitHwMonInProgFiles &&
+                    VerifyFileTrust(norm) != TrustStatus::TRUSTED_MICROSOFT &&
                     HasByovdInternalMarkers(norm, mk) &&
                     reportedFiles.insert(normLow).second) {
                     Finding f;
@@ -1333,8 +1338,13 @@ void BootkitScanner::CheckKernelDriversAndByovd(std::vector<Finding>& out) const
                     f.boot_reboot_needed = true;
                     out.push_back(std::move(f));
                 } else if (std::filesystem::exists(drvPath)) {
+                    bool isLegitHwMonInProgFiles =
+                        (drvLow.find(L"\\program files\\") != std::wstring::npos ||
+                         drvLow.find(L"\\program files (x86)\\") != std::wstring::npos) &&
+                        (fname == L"openhardwaremonitorlib.sys" || fname == L"librehardwaremonitorlib.sys");
                     std::string mk;
-                    if (drvLow.find(L"\\windows\\system32\\drivers\\") == std::wstring::npos &&
+                    if (!isLegitHwMonInProgFiles &&
+                        drvLow.find(L"\\windows\\system32\\drivers\\") == std::wstring::npos &&
                         VerifyFileTrust(drvPath) != TrustStatus::TRUSTED_MICROSOFT &&
                         HasByovdInternalMarkers(drvPath, mk) &&
                         reportedFiles.insert(drvLow).second) {
